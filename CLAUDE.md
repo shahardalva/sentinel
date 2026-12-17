@@ -75,6 +75,13 @@ tool policies, and writes an audit log.
   store error ERROR and 500. The plaintext key is only in the create-key 201; every response
   is no-store. One INFO "admin" line per change (action, ids, prefix,
   actor "admin-token"), never the key or token.
+- Secrets: internal/secrets, stdlib only, not wired into the proxy yet.
+  Scan finds 8 credential types (Types(), a closed set for labels) in raw
+  body bytes; Redact replaces each with [REDACTED:<type>], keeping JSON
+  valid. Candidates come from literal prefixes (via '_'/'-' bytes, or
+  substring search), then an anchored regexp on a bounded window, never
+  an unanchored one over the body: linear cost. Test fixtures are built
+  at run time so no literal looks like a live key to push protection.
 - Later: Kafka (franz-go), ClickHouse, Python detector service over gRPC
 
 ## Principles

@@ -561,6 +561,7 @@ sentinel/
 ├── cmd/benchguard/           # make bench-gateway's check that every upstream gateway-bench resolved is the mock
 ├── internal/devcert/         # certificate generation used by devcerts and tests
 ├── internal/ratelimit/       # per-key rate limiting
+├── internal/secrets/         # finds and redacts credentials in request bodies (not wired in yet)
 │   ├── ratelimit.go          #   token bucket as an atomic Redis Lua script
 │   └── breaker.go            #   circuit breaker around Redis
 ├── internal/proxy/           # provider-agnostic core
