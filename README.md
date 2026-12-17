@@ -563,6 +563,7 @@ sentinel/
 ├── internal/ratelimit/       # per-key rate limiting
 │   ├── ratelimit.go          #   token bucket as an atomic Redis Lua script
 │   └── breaker.go            #   circuit breaker around Redis
+├── internal/secrets/         # finds and redacts credentials in request bodies (not wired in yet)
 ├── internal/proxy/           # provider-agnostic core
 │   ├── admission.go          #   concurrency cap shared by all routes
 │   ├── auth.go               #   gateway key authentication

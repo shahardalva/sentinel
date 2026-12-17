@@ -75,6 +75,20 @@ tool policies, and writes an audit log.
   store error ERROR and 500. The plaintext key is only in the create-key 201; every response
   is no-store. One INFO "admin" line per change (action, ids, prefix,
   actor "admin-token"), never the key or token.
+- Secrets: internal/secrets, stdlib only, not wired into the proxy yet.
+  Scan finds 8 credential types (Types(), a closed set for labels) in raw
+  body bytes; Redact replaces each with [REDACTED:<type>]. A valid JSON
+  body stays valid: token classes hold no quote or backslash, a private
+  key never spans a quote, and a match never starts inside an escape
+  (backslash parity; \n, \r, \t, \b, \f, \uXXXX). Overlaps merge.
+  Candidates come from literal prefixes (via '_'/'-' bytes, or substring
+  search); hand-written matchers read a bounded number of bytes, and a
+  recognizer skips candidates inside a token it matched or a run it saw
+  fail. No regexp. TestScan_LinearWork bounds bytes read per body byte.
+  Not found: \uXXXX-escaped secrets, secrets split across strings, a
+  token's part past its maximum length. Fixtures are built at run time
+  (no literal looks like a live key to push protection), one per prefix,
+  listed independently of the matchers' own lists.
 - Later: Kafka (franz-go), ClickHouse, Python detector service over gRPC
 
 ## Principles
