@@ -43,7 +43,7 @@ func BenchmarkScan(b *testing.B) {
 // A body built to make the scanner work: every prefix, many times, never
 // a whole secret. The cost must stay linear in the size.
 func BenchmarkScan_Adversarial(b *testing.B) {
-	unit := "AKIA" + strings.Repeat("A", 20) + " xAKIA" + strings.Repeat("B", 16) + " ghp_short sk-ant-x sk-proj-x snl_x xoxb-x sk_live_x " +
+	unit := "AKIA" + strings.Repeat("A", 20) + " xAKIA" + strings.Repeat("B", 16) + " ghp_short sk-ant-ab12-x sk-proj-abcdefgh snl_x xoxb-1-x xoxb- sk_live_x github_pat_ " +
 		"-----BEGIN PRIVATE KEY-----\\nabc "
 	for _, size := range []int{32 << 10, 1 << 20} {
 		body := body(strings.Repeat(unit, size/len(unit)+1)[:size])
