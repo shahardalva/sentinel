@@ -52,7 +52,7 @@ tool policies, and writes an audit log.
   "startup interrupted" and returns nil (only when the error is Canceled
   or DeadlineExceeded and the signal ctx is done). It sees the store as a keyStore
   interface (openStore is a var, so tests use a fake). The refresh ctx is not the
-  signal's; shutdown: admin stops accepting at once, alongside the API
+  signal's; shutdown: /readyz turns 503 first; admin stops accepting at once, alongside the API
   drain (30 s), then admin.API.Drain waits for its handlers (5 s grace,
   WARN if cut, then up to 6 s; still running: WARN, pool left open);
   metrics, then cancel the refresh, wait for Done (5 s; if it doesn't
@@ -205,13 +205,21 @@ tool policies, and writes an audit log.
 - SENTINEL_ADDR (optional): listen address, default 127.0.0.1:8081
   (loopback only). Set it explicitly to expose the gateway on a network.
 - SENTINEL_METRICS_ADDR (optional): metrics listener, default
-  127.0.0.1:9464, serving only GET /metrics, never on the API port. "off"
+  127.0.0.1:9464, serving only GET /metrics and the Kubernetes probes GET
+  /livez (200 while serving) and GET /readyz (200 from the API bind,
+  set before "listening" is logged, until shutdown starts or the API
+  Serve fails, else 503; never a shared dependency such as the key
+  store), never on the API port. In Kubernetes: a native preStop sleep
+  (shutdown closes the listener at once), the addr on 0.0.0.0, and a
+  startupProbe (the listener binds after startKeys and the Redis
+  warm-up). "off" (no probes either)
   disables metrics (no listener, no Recorder). Must be host:port with a
   numeric port other than SENTINEL_ADDR's on any host (compared as
   numbers; port 0 exempt), else startup stops; so does a failed bind.
   Binds before the API listener and logs "metrics listening"; shut down
   after the API. A metrics Serve error later is logged at ERROR and the
-  API keeps serving; API errors stay fatal. A provider panic is logged and
+  API keeps serving (in Kubernetes the probes then fail and the pod
+  restarts); API errors stay fatal. A provider panic is logged and
   recorded as a failure (500 unless a status was sent), then re-raised. The "unauthorized" WARN is rate-limited (one per
   10s, with a suppressed count) across all routes via one proxy.Auth.
 - ANTHROPIC_BASE_URL (optional): upstream override, default https://api.anthropic.com.
