@@ -8,6 +8,7 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -20,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -430,6 +432,12 @@ func serve(ctx context.Context, logger *slog.Logger, cfg config) error {
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
 	}
 
+	// ready is what /readyz reports: true from the API bind until shutdown
+	// starts. Only this pod's own state: a shared dependency such as the
+	// key store would make every pod unready at once and leave the Service
+	// with no endpoints, where a 503 from the gateway says more.
+	var ready atomic.Bool
+
 	// The metrics listener binds first, so "listening", which make
 	// bench-gateway waits for, still means the whole gateway is up. A bind
 	// failure stops startup; once serving, a metrics failure only loses
@@ -440,7 +448,7 @@ func serve(ctx context.Context, logger *slog.Logger, cfg config) error {
 		if err != nil {
 			return fmt.Errorf("SENTINEL_METRICS_ADDR: %w", err)
 		}
-		metricsSrv = newMetricsServer(metrics.Handler(), logger)
+		metricsSrv = newMetricsServer(metrics.Handler(), ready.Load, logger)
 		go func() {
 			if err := metricsSrv.Serve(mln); !errors.Is(err, http.ErrServerClosed) {
 				logger.Error("metrics server stopped; the API keeps serving without metrics", "error", err)
@@ -484,6 +492,7 @@ func serve(ctx context.Context, logger *slog.Logger, cfg config) error {
 	}
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve(ln) }()
+	ready.Store(true)
 
 	select {
 	case err := <-errCh:
@@ -495,6 +504,8 @@ func serve(ctx context.Context, logger *slog.Logger, cfg config) error {
 	// Give in-flight requests, including streams, a grace period to finish,
 	// then cut whatever is still open.
 	logger.Info("shutting down", "grace_period", shutdownTimeout.String())
+	// First, so the pod leaves the Service's endpoints while it drains.
+	ready.Store(false)
 	// The admin API stops alongside the API's drain, not after it: no
 	// change starts once shutdown has begun. The deferred stopAdminAPI
 	// waits for it before the store is closed.
@@ -517,10 +528,14 @@ func serve(ctx context.Context, logger *slog.Logger, cfg config) error {
 	return nil
 }
 
+// listenAPI is net.Listen for the API listener; a var so tests can hold
+// the bind.
+var listenAPI = net.Listen
+
 // listen binds addr and only then logs "listening", so the line means the
 // port is open. make bench-gateway waits for it.
 func listen(logger *slog.Logger, addr string) (net.Listener, error) {
-	ln, err := net.Listen("tcp", addr)
+	ln, err := listenAPI("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
@@ -720,11 +735,23 @@ func newMetrics(cfg config, admission *proxy.Admission, breakerOpen func() bool)
 	return telemetry.New(tc)
 }
 
-// newMetricsServer serves metrics on GET /metrics and nothing else. Unlike
-// the API server it has whole-request timeouts: a scrape is short.
-func newMetricsServer(metrics http.Handler, logger *slog.Logger) *http.Server {
+// newMetricsServer serves metrics on GET /metrics and the Kubernetes probes
+// on GET /livez (200 while the process serves) and GET /readyz (200 while
+// ready returns true, else 503), and nothing else. Unlike the API server
+// it has whole-request timeouts: a scrape is short.
+func newMetricsServer(metrics http.Handler, ready func() bool, logger *slog.Logger) *http.Server {
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", metrics)
+	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, _ *http.Request) {
+		writeProbe(w, http.StatusOK, "ok")
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if ready() {
+			writeProbe(w, http.StatusOK, "ok")
+			return
+		}
+		writeProbe(w, http.StatusServiceUnavailable, "not ready")
+	})
 	return &http.Server{
 		Handler:           mux,
 		ReadHeaderTimeout: 5 * time.Second,
@@ -733,6 +760,14 @@ func newMetricsServer(metrics http.Handler, logger *slog.Logger) *http.Server {
 		IdleTimeout:       60 * time.Second,
 		ErrorLog:          slog.NewLogLogger(logger.Handler(), slog.LevelError),
 	}
+}
+
+// writeProbe answers a probe in plain text, never cached.
+func writeProbe(w http.ResponseWriter, status int, msg string) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(status)
+	_, _ = io.WriteString(w, msg+"\n")
 }
 
 // newMux registers the routes of every enabled upstream (see

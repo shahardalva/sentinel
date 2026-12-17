@@ -205,7 +205,10 @@ tool policies, and writes an audit log.
 - SENTINEL_ADDR (optional): listen address, default 127.0.0.1:8081
   (loopback only). Set it explicitly to expose the gateway on a network.
 - SENTINEL_METRICS_ADDR (optional): metrics listener, default
-  127.0.0.1:9464, serving only GET /metrics, never on the API port. "off"
+  127.0.0.1:9464, serving only GET /metrics and the Kubernetes probes GET
+  /livez (200 while serving) and GET /readyz (200 from the API bind until
+  shutdown starts, else 503; never a shared dependency such as the key
+  store), never on the API port. "off" (no probes either)
   disables metrics (no listener, no Recorder). Must be host:port with a
   numeric port other than SENTINEL_ADDR's on any host (compared as
   numbers; port 0 exempt), else startup stops; so does a failed bind.
