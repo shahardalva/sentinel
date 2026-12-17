@@ -97,3 +97,43 @@ jobs:
         run: |
           docker build --target gateway -t sentinel-gateway:ci .
           docker build --target mockupstream -t sentinel-mockupstream:ci .
+
+  # Static checks of the EKS stack and the manifests; nothing here talks
+  # to AWS or a cluster.
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive deploy/terraform
+
+      - name: terraform validate
+        working-directory: deploy/terraform/eks
+        run: |
+          terraform init -backend=false -input=false
+          terraform validate
+
+      - uses: terraform-linters/setup-tflint@v4
+
+      - name: tflint
+        working-directory: deploy/terraform/eks
+        run: |
+          tflint --init
+          tflint --format compact
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - name: Manifests are valid Kubernetes
+        run: |
+          go install github.com/yannh/kubeconform/cmd/kubeconform@v0.6.7
+          kubectl kustomize deploy/k8s/base | "$(go env GOPATH)/bin/kubeconform" -strict -summary
+
+      - name: shellcheck
+        run: shellcheck deploy/eks/*.sh

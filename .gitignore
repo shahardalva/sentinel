@@ -40,3 +40,13 @@ certs/
 # Claude Code: personal settings and worktrees
 .claude/settings.local.json
 .claude/worktrees/
+
+# Terraform state, plans and local variables (may hold your IP)
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+
+# Per-cluster overlay with keys and dev certificates, from deploy/eks/deploy.sh
+deploy/k8s/local/

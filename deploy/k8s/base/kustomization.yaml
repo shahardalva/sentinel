@@ -1,0 +1,13 @@
+# The base is complete but for what differs per cluster: image names, the
+# client keys and the dev certificates. deploy/eks/deploy.sh writes an
+# overlay with those in deploy/k8s/local (gitignored).
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: sentinel
+labels:
+  - pairs:
+      app.kubernetes.io/part-of: sentinel
+resources:
+  - namespace.yaml
+  - mockupstream.yaml
+  - gateway.yaml

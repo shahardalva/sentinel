@@ -134,6 +134,13 @@ tool policies, and writes an audit log.
   ("anthropic" or "openai"), BENCH_UPSTREAM (a bare name such as
   mockcompat, never a path: Git Bash rewrites a leading "/"), DURATION_S
   and STREAM pass through.
+- deploy/terraform/eks (VPC, EKS, ECR; local state, gitignored) and
+  deploy/k8s/base (kustomize; gateway and mockupstream only, ClusterIP,
+  dummy upstream keys on the mock). deploy/eks/deploy.sh pushes images
+  tagged with the commit and writes the gitignored overlay
+  deploy/k8s/local (client key, dev certs). The user runs terraform,
+  deploy.sh and kubectl against AWS; CI only validates (terraform
+  validate, tflint, kubeconform, shellcheck).
 - Compose without make: docker compose up (real), or add
   -f docker-compose.yml -f docker-compose.mock.yml --profile mock (mock).
 
