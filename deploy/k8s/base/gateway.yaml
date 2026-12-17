@@ -1,0 +1,155 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gateway
+spec:
+  replicas: 2
+  # A new pod must be ready before an old one goes: rollouts never drop
+  # below two serving replicas.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gateway
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: gateway
+    spec:
+      automountServiceAccountToken: false
+      # preStop sleep 5 s + API drain 30 s + metrics 5 s (+ key refresh
+      # 5 s with a key store), with room to spare.
+      terminationGracePeriodSeconds: 50
+      # One replica per zone when it can (best effort: with one node both
+      # share it), so losing a zone leaves one.
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app.kubernetes.io/name: gateway
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: gateway
+          image: sentinel-gateway
+          ports:
+            - name: api
+              containerPort: 8081
+            - name: metrics
+              containerPort: 9464
+          env:
+            # Off loopback: the kubelet probes the pod's IP.
+            - name: SENTINEL_ADDR
+              value: 0.0.0.0:8081
+            - name: SENTINEL_METRICS_ADDR
+              value: 0.0.0.0:9464
+            - name: SENTINEL_UPSTREAMS
+              value: anthropic,openai
+            # Both upstreams on the mock, with dummy keys: never a real API.
+            - name: ANTHROPIC_BASE_URL
+              value: https://mockupstream:9090
+            - name: OPENAI_BASE_URL
+              value: https://mockupstream:9090/v1
+            - name: ANTHROPIC_API_KEY
+              value: mock-not-a-real-key
+            - name: OPENAI_API_KEY
+              value: mock-not-a-real-key
+            - name: SENTINEL_UPSTREAM_CA_FILE
+              value: /certs/ca.pem
+            # The Go runtime doesn't read the cgroup memory limit; under
+            # it by a margin, the GC works harder before the OOM killer.
+            - name: GOMEMLIMIT
+              value: 230MiB
+            - name: SENTINEL_API_KEYS
+              valueFrom:
+                secretKeyRef:
+                  name: gateway-client-keys
+                  key: api-keys
+          # The listener binds after startup work (a key store, a Redis
+          # warm-up), so liveness waits for this to pass first.
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: metrics
+            periodSeconds: 2
+            failureThreshold: 30
+          # On the metrics listener: if it fails, liveness restarts a pod
+          # whose API may still serve. Outside Kubernetes a metrics
+          # failure only loses metrics.
+          livenessProbe:
+            httpGet:
+              path: /livez
+              port: metrics
+            periodSeconds: 10
+            timeoutSeconds: 2
+            failureThreshold: 3
+          # /readyz turns 503 only at shutdown, when the pod is already
+          # leaving the endpoints; a tight probe would only let a slow
+          # (throttled t3) node flap both replicas out at once.
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: metrics
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          lifecycle:
+            # Endpoints drop a terminating pod asynchronously; keep the
+            # listener open until they have. Native sleep: the distroless
+            # image has no sleep binary.
+            preStop:
+              sleep:
+                seconds: 5
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: ca
+              mountPath: /certs
+              readOnly: true
+      volumes:
+        - name: ca
+          configMap:
+            name: upstream-ca
+---
+apiVersion: v1
+kind: Service
+metadata:
+  # ClusterIP only: no load balancer to pay for or to leave behind on
+  # destroy. Reach it with kubectl port-forward.
+  name: gateway
+spec:
+  selector:
+    app.kubernetes.io/name: gateway
+  ports:
+    - name: api
+      port: 8081
+      targetPort: api
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  # A node drain never takes both replicas at once.
+  name: gateway
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: gateway

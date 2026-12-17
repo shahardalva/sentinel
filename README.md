@@ -87,6 +87,9 @@ Sentinel addresses these at the network layer, so applications don't need to cha
 - Every response carries an `X-Request-Id` header that matches the log line.
 - OpenTelemetry metrics on a separate loopback listener (`GET /metrics` on `127.0.0.1:9464`): requests, latency, the gateway's own overhead, per-stage durations, rate-limit outcomes, auth rejections, concurrency and the Redis breaker. Labels come only from closed sets. The compose stack adds Prometheus and a provisioned Grafana dashboard. See [Observability](#observability).
 
+**Deployment**
+- AWS EKS with Terraform (VPC, cluster, ECR) and Kubernetes manifests: two gateway replicas across zones, liveness and readiness probes, a `preStop` drain, a PodDisruptionBudget, and the `restricted` Pod Security Standard. CI runs `terraform validate`, `tflint` and `kubeconform`. See [deploy/eks](deploy/eks/README.md).
+
 **Engineering**
 - Three third-party dependencies with a reason each: `go-redis` for rate limiting ([ADR 0002](docs/adr/0002-rate-limiting.md)), OpenTelemetry with its Prometheus exporter for metrics ([ADR 0004](docs/adr/0004-opentelemetry-metrics.md)), which brings `prometheus/client_golang` with it, and `pgx` for the key store ([ADR 0005](docs/adr/0005-postgres-client-keys.md)). The core in `internal/proxy` imports none of them.
 - Provider-agnostic core. The handler knows nothing about Anthropic or OpenAI; provider-specific behavior lives behind a `Provider` interface. Adding the OpenAI provider changed no file in the core.
@@ -576,6 +579,9 @@ sentinel/
 │   └── upstream/             # shared upstream plumbing: base URL rule, TLS client, header checks
 ├── observability/            # compose stack's Prometheus config, Grafana provisioning and dashboard
 ├── bench/                    # k6 load test and results
+├── deploy/terraform/eks/     # Terraform: VPC, EKS cluster, ECR
+├── deploy/k8s/base/          # Kubernetes manifests (kustomize): gateway, mock upstream
+├── deploy/eks/               # deploy.sh and the EKS runbook
 ├── docs/
 │   ├── adr/                  # architecture decision records
 │   ├── notes.md              # dev log: what was done, decided, learned, next
@@ -668,7 +674,7 @@ Where the project is heading. Not yet built; the diagram at the top of this READ
 | **3. Detection** | Secret detection in the gateway, a Python detector service over gRPC for PII and prompt injection, a public evaluation set with precision and recall |
 | **4. Agents** | MCP proxy with tool pinning, tool allowlists and scopes per tenant |
 | **5. Audit pipeline** | Kafka event stream, workers for LLM-as-judge and alerts, ClickHouse audit log with a hash chain, dashboard |
-| **6. Deployment** | Helm chart, Kubernetes with autoscaling and zero-downtime rollouts, AWS with Terraform |
+| **6. Deployment** | EKS with Terraform done ([deploy/eks](deploy/eks/README.md)); next: Redis and Postgres in the cluster, an Ingress, autoscaling, Helm chart |
 
 ## License
 
