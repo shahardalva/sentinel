@@ -486,13 +486,15 @@ func serve(ctx context.Context, logger *slog.Logger, cfg config) error {
 		defer func() { storeIdle = stopAdminAPI() }()
 	}
 
-	ln, err := listen(logger, cfg.addr)
+	ln, err := listen(logger, cfg.addr, &ready)
 	if err != nil {
 		return err
 	}
+	// Deferred last, so it runs first on every return: the deferred
+	// admin and key shutdowns can take seconds, and the API is gone.
+	defer ready.Store(false)
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve(ln) }()
-	ready.Store(true)
 
 	select {
 	case err := <-errCh:
@@ -532,13 +534,16 @@ func serve(ctx context.Context, logger *slog.Logger, cfg config) error {
 // the bind.
 var listenAPI = net.Listen
 
-// listen binds addr and only then logs "listening", so the line means the
-// port is open. make bench-gateway waits for it.
-func listen(logger *slog.Logger, addr string) (net.Listener, error) {
+// listen binds addr, marks the gateway ready, and only then logs
+// "listening", so the line means the port is open and /readyz says so.
+// make bench-gateway waits for it. Ready before Serve is safe: the kernel
+// queues connections on a bound socket.
+func listen(logger *slog.Logger, addr string, ready *atomic.Bool) (net.Listener, error) {
 	ln, err := listenAPI("tcp", addr)
 	if err != nil {
 		return nil, err
 	}
+	ready.Store(true)
 	logger.Info("listening", "addr", ln.Addr().String())
 	return ln, nil
 }

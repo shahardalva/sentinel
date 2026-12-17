@@ -1415,23 +1415,32 @@ func TestLoadConfig_ReservedNames(t *testing.T) {
 	}
 }
 
-// TestListen checks that "listening" is logged only once the port is bound.
+// TestListen checks that "listening" is logged, and the gateway marked
+// ready, only once the port is bound.
 func TestListen(t *testing.T) {
 	var buf strings.Builder
 	logger := slog.New(slog.NewTextHandler(&buf, nil))
-	ln, err := listen(logger, "127.0.0.1:0")
+	var ready atomic.Bool
+	ln, err := listen(logger, "127.0.0.1:0", &ready)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer ln.Close()
+	if !ready.Load() {
+		t.Error("not ready after a successful bind")
+	}
 	if want := "msg=listening addr=" + ln.Addr().String() + "\n"; !strings.HasSuffix(buf.String(), want) {
 		t.Errorf("log = %q, want it to end with %q", buf.String(), want)
 	}
 
 	buf.Reset()
-	if ln2, err := listen(logger, ln.Addr().String()); err == nil {
+	var ready2 atomic.Bool
+	if ln2, err := listen(logger, ln.Addr().String(), &ready2); err == nil {
 		ln2.Close()
 		t.Fatal("second listen on a bound port succeeded")
+	}
+	if ready2.Load() {
+		t.Error("ready after a failed bind")
 	}
 	if buf.Len() != 0 {
 		t.Errorf("a failed bind logged %q", buf.String())

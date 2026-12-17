@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"errors"
 	"io"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -56,10 +58,15 @@ func TestServe_HealthEndpoints(t *testing.T) {
 // pod must not get traffic.
 func TestServe_NotReadyUntilAPIListens(t *testing.T) {
 	defer func(f func(string, string) (net.Listener, error)) { listenAPI = f }(listenAPI)
-	binding, release := make(chan struct{}), make(chan struct{})
+	binding, release, quit := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	listenAPI = func(network, addr string) (net.Listener, error) {
 		close(binding)
-		<-release
+		// quit frees serve if the test fails before release.
+		select {
+		case <-release:
+		case <-quit:
+			return nil, errors.New("test ended")
+		}
 		return net.Listen(network, addr)
 	}
 	cfg, err := loadConfig(env(map[string]string{
@@ -75,7 +82,15 @@ func TestServe_NotReadyUntilAPIListens(t *testing.T) {
 	ctx, stop := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- serve(ctx, slog.New(slog.NewJSONHandler(logs, nil)), cfg) }()
-	defer func() { stop(); <-done }()
+	defer func() {
+		stop()
+		close(quit)
+		select {
+		case <-done:
+		case <-time.After(10 * time.Second):
+			t.Error("serve did not return")
+		}
+	}()
 
 	wait(t, binding, 5*time.Second, "the API bind")
 	var metricsAddr string
@@ -113,8 +128,9 @@ func TestServe_NotReadyUntilAPIListens(t *testing.T) {
 // doesn't restart a pod that is only draining.
 func TestServe_NotReadyWhileDraining(t *testing.T) {
 	reached, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		close(reached)
+		once.Do(func() { close(reached) })
 		<-release
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{}`))
@@ -165,6 +181,7 @@ func TestServe_NotReadyWhileDraining(t *testing.T) {
 	}
 	select {
 	case err := <-r.done:
+		r.done <- err // for the cleanup
 		t.Fatalf("serve returned (%v) with a request still in flight", err)
 	default:
 	}
@@ -173,4 +190,78 @@ func TestServe_NotReadyWhileDraining(t *testing.T) {
 	if code := wait(t, inFlight, 5*time.Second, "the in-flight response"); code != http.StatusOK {
 		t.Errorf("request in flight at shutdown: %d, want 200", code)
 	}
+}
+
+// When the API server fails, /readyz answers 503 at once, not after the
+// admin API and the key refresh have stopped, which can take seconds.
+func TestServe_NotReadyAfterAPIServeFails(t *testing.T) {
+	f := newFakeStore()
+	inAdmin, releaseAdmin := make(chan struct{}), make(chan struct{})
+	var adminOnce sync.Once
+	f.createTenant = func(context.Context) {
+		adminOnce.Do(func() { close(inAdmin) })
+		<-releaseAdmin
+	}
+	defer func() {
+		select {
+		case <-releaseAdmin:
+		default:
+			close(releaseAdmin)
+		}
+	}()
+	useStore(t, f, nil)
+
+	defer func(f func(string, string) (net.Listener, error)) { listenAPI = f }(listenAPI)
+	apiLn := make(chan net.Listener, 1)
+	listenAPI = func(network, addr string) (net.Listener, error) {
+		ln, err := net.Listen(network, addr)
+		if err == nil {
+			apiLn <- ln
+		}
+		return ln, err
+	}
+
+	r := startServe(t, dbVars(t, "postgres://fake"))
+	if code, _, _ := probe(t, http.MethodGet, "http://"+r.metrics+"/readyz"); code != http.StatusOK {
+		t.Fatalf("readyz while serving: %d, want 200", code)
+	}
+
+	// An admin change held in flight keeps serve in its deferred admin
+	// shutdown after the API fails.
+	go func() {
+		req, _ := http.NewRequest(http.MethodPost, "http://"+r.admin+"/admin/tenants", strings.NewReader(`{"name":"acme"}`))
+		req.Header.Set("Authorization", "Bearer "+testToken)
+		req.Header.Set("Content-Type", "application/json")
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+		}
+	}()
+	wait(t, inAdmin, 5*time.Second, "the admin call")
+
+	// Closing the listener under Serve makes Accept fail for good, as fd
+	// exhaustion past its retries would.
+	(<-apiLn).Close()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		code, _, _ := probe(t, http.MethodGet, "http://"+r.metrics+"/readyz")
+		if code == http.StatusServiceUnavailable {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("readyz after the API server failed: %d, want 503", code)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	select {
+	case err := <-r.done:
+		r.done <- err // for the cleanup
+		t.Fatalf("serve returned (%v) before the admin call ended; the check above proved nothing", err)
+	default:
+	}
+
+	close(releaseAdmin)
+	if err := wait(t, r.done, 15*time.Second, "serve to return"); err == nil {
+		t.Error("serve = nil after the API server failed, want its error")
+	}
+	r.done <- nil // for the cleanup
 }
