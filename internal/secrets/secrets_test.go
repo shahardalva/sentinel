@@ -67,7 +67,7 @@ func fixtures(t testing.TB) map[string]struct{ typ, secret string } {
 	add("sk-", "openai_api_key", "sk"+"-"+alnum(20)+"T3Blbk"+"FJ"+alnum(20)) // legacy, 48
 	add("-----BEGIN ", "private_key", pemKey)
 	add("snl_", "sentinel_api_key", sentinelKey(t))
-	for _, p := range []string{"xoxa-", "xoxb-", "xoxp-", "xoxr-", "xoxs-"} {
+	for _, p := range []string{"xoxa-", "xoxb-", "xoxo-", "xoxp-", "xoxr-", "xoxs-"} {
 		add(p, "slack_token", p+"1234567890-0987654321-"+alnum(24))
 	}
 	add("xoxe-", "slack_token", "xoxe"+"-1-"+alnum(140))
@@ -187,6 +187,50 @@ func TestScan_PGPKey(t *testing.T) {
 	}
 }
 
+// A token never starts on an escape's letter: "\rk_live_..." is a
+// carriage return and text, and redacting from the r would leave a lone
+// backslash.
+func TestScan_NeverStartsInsideAnEscape(t *testing.T) {
+	b := []byte(`{"a":"x\rk_live_` + alnum(24) + `"}`)
+	got := Scan(b)
+	if out := Redact(b, got); !json.Valid(out) || len(got) != 0 {
+		t.Errorf("findings %+v, redacted %s; want none", got, out)
+	}
+}
+
+// A real token right after a failed prefix is still found.
+func TestScan_TokenAfterAFailedPrefix(t *testing.T) {
+	for _, tt := range []struct{ lead, secret string }{
+		{"ghp" + "_", githubPAT},
+		{"ghp" + "_", "github" + "_pat_" + alnum(22) + "_" + alnum(59)},
+		{"sk_live" + "_", stripe},
+		{"rk_live" + "_", stripe},
+	} {
+		b := body(tt.lead + tt.secret)
+		got := Scan(b)
+		if len(got) != 1 || string(b[got[0].Start:got[0].End]) != tt.secret {
+			t.Errorf("%q then a token: findings %+v, want the token", tt.lead, got)
+		}
+	}
+}
+
+// Fine-grained GitHub tokens: a longer second part, and a hyphen after.
+func TestScan_GitHubFineGrainedVariants(t *testing.T) {
+	for _, secret := range []string{
+		"github" + "_pat_" + alnum(22) + "_" + alnum(70),
+	} {
+		b := body(secret + "-suffix")
+		got := Scan(b)
+		if len(got) != 1 || string(b[got[0].Start:got[0].End]) != secret {
+			t.Errorf("%q: findings %+v, want it whole", secret, got)
+		}
+	}
+	b := body("github" + "_pat_" + alnum(22) + "_" + alnum(59) + "-")
+	if got := Scan(b); len(got) != 1 {
+		t.Errorf("token then '-': findings %+v, want 1", got)
+	}
+}
+
 // A BEGIN in one JSON string and an END in another are not one key:
 // redacting between them would break the JSON or remove its structure.
 func TestScan_PrivateKeyNeverSpansStrings(t *testing.T) {
@@ -274,7 +318,7 @@ func TestScan_SeveralInOrderAndRepeats(t *testing.T) {
 // body of near-misses must not cost more per byte than a few passes.
 func TestScan_LinearWork(t *testing.T) {
 	const size = 256 << 10
-	const budget = 64 // bytes read per body byte
+	const budget = 32 // bytes read per body byte; the worst unit reads about 25
 	for _, unit := range []string{
 		"xoxb" + "-1-",
 		"xoxb" + "-",
@@ -291,6 +335,12 @@ func TestScan_LinearWork(t *testing.T) {
 		"-----BEGIN " + "PRIVATE KEY-----",
 		"-----BEGIN " + "PRIVATE KEY-----x-----END ",
 		`\\\\\n`,
+		"-",
+		"_",
+		strings.Repeat(`\`, 999) + "nsk-",
+		strings.Repeat(`\`, 999) + "nAKIA",
+		"sk-",
+		"xoxe.xoxp-",
 	} {
 		b := []byte(strings.Repeat(unit, size/len(unit)+1)[:size])
 		if _, work := scan(b); work > budget*len(b) {

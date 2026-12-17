@@ -152,7 +152,7 @@ func matchAWS(b []byte, s int, _ *scanState) result {
 }
 
 // GitHub: classic tokens (gh?_ and 36 or more alphanumerics) and
-// fine-grained ones (github_pat_, 22, '_', 59).
+// fine-grained ones (github_pat_, 22, '_', 59 or more).
 func matchGitHub(b []byte, s int, _ *scanState) result {
 	if bytes.HasPrefix(b[s:], []byte("github_pat_")) {
 		i := s + len("github_pat_")
@@ -160,8 +160,8 @@ func matchGitHub(b []byte, s int, _ *scanState) result {
 		if j-i != 22 || j >= len(b) || b[j] != '_' {
 			return fail(s+1, j)
 		}
-		e := run(b, j+1, 60, &alnumC)
-		if e-(j+1) != 59 || (e < len(b) && base64urlC[b[e]]) {
+		e := run(b, j+1, maxGitHub+1, &alnumC)
+		if n := e - (j + 1); n < 59 || n > maxGitHub {
 			return fail(s+1, e)
 		}
 		return result{end: e, seen: e}
@@ -169,8 +169,9 @@ func matchGitHub(b []byte, s int, _ *scanState) result {
 	i := s + len("ghp_")
 	e := run(b, i, maxGitHub+1, &alnumC)
 	if n := e - i; n < 36 || n > maxGitHub {
-		// No other prefix fits inside an alphanumeric run: it needs '_'.
-		return fail(e, e)
+		// A prefix may end on this one's '_' (ghp_ghp_...), so skip only
+		// to the run; candidates inside it fail leftBoundary anyway.
+		return fail(i, e)
 	}
 	return result{end: e, seen: e}
 }
@@ -216,7 +217,7 @@ func matchSentinel(b []byte, s int, _ *scanState) result {
 
 // Slack: bot, user, app-level, refresh and rotating tokens. After the
 // prefix, a numeric segment, '-', and at least 10 more characters.
-var slackPrefixes = []string{"xoxe.xoxp-", "xoxa-", "xoxb-", "xoxp-", "xoxr-", "xoxs-", "xoxe-", "xapp-"}
+var slackPrefixes = []string{"xoxe.xoxp-", "xoxa-", "xoxb-", "xoxo-", "xoxp-", "xoxr-", "xoxs-", "xoxe-", "xapp-"}
 
 func matchSlack(b []byte, s int, _ *scanState) result {
 	i := s
@@ -243,7 +244,8 @@ func matchStripe(b []byte, s int, _ *scanState) result {
 	i := s + len("sk_live_")
 	e := run(b, i, maxStripe+1, &alnumC)
 	if n := e - i; n < 20 || n > maxStripe {
-		return fail(e, e)
+		// As for GitHub: sk_live_sk_live_... holds a key after the prefix.
+		return fail(i, e)
 	}
 	return result{end: e, seen: e}
 }
@@ -284,12 +286,12 @@ func pemLine(b []byte, s int, lead string) int {
 	}
 	i := s + len(lead)
 	j := run(b, i, 64, &pemWordC)
-	words := string(b[i:j])
+	words := b[i:j]
 	if !bytes.HasPrefix(b[j:], []byte("-----")) {
 		return -1
 	}
-	for _, kind := range []string{"PRIVATE KEY", "PRIVATE KEY BLOCK"} {
-		if words == kind || strings.HasSuffix(words, " "+kind) {
+	for _, kind := range [][]byte{[]byte("PRIVATE KEY"), []byte("PRIVATE KEY BLOCK")} {
+		if bytes.HasSuffix(words, kind) && (len(words) == len(kind) || words[len(words)-len(kind)-1] == ' ') {
 			return j + len("-----")
 		}
 	}
@@ -352,6 +354,7 @@ func scan(b []byte) ([]Finding, int) {
 		cands = r.candidates(b, cands[:0], &st.work)
 		until := 0
 		for _, s := range cands {
+			st.work++
 			if s < until || !leftBoundary(b, s) {
 				continue
 			}
@@ -392,8 +395,10 @@ func (r *recognizer) candidates(b []byte, dst []int, work *int) []int {
 		for i := 0; ; {
 			j := bytes.Index(b[i:], []byte(p))
 			if j < 0 {
+				*work += len(b) - i
 				break
 			}
+			*work += j + 1
 			dst = append(dst, i+j)
 			i += j + 1
 		}
@@ -402,8 +407,10 @@ func (r *recognizer) candidates(b []byte, dst []int, work *int) []int {
 		for i := 0; ; {
 			j := bytes.IndexByte(b[i:], g.sep)
 			if j < 0 {
+				*work += len(b) - i
 				break
 			}
+			*work += j + 1
 			at := i + j
 			for k, p := range g.prefixes {
 				if s := at - g.offsets[k]; s >= 0 && bytes.HasPrefix(b[s:], []byte(p)) {
@@ -425,6 +432,11 @@ func (r *recognizer) candidates(b []byte, dst []int, work *int) []int {
 // after a byte that can't be part of one, or right after a JSON escape
 // (\n, \r, \t, \b, \f or \uXXXX), whose letters belong to the escape.
 func leftBoundary(b []byte, i int) bool {
+	// The letter of an escape such as \r is not text: a token starting
+	// there would end the redaction inside the escape.
+	if i > 0 && b[i-1] == '\\' && escapeAt(b, i-1) {
+		return false
+	}
 	if i == 0 || !alnumC[b[i-1]] {
 		return true
 	}
