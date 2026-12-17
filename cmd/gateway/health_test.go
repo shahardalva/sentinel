@@ -57,7 +57,10 @@ func TestServe_HealthEndpoints(t *testing.T) {
 // The metrics listener is up before the API's; until the API listens, the
 // pod must not get traffic.
 func TestServe_NotReadyUntilAPIListens(t *testing.T) {
-	defer func(f func(string, string) (net.Listener, error)) { listenAPI = f }(listenAPI)
+	// A cleanup, not a defer: it runs after startServe's, once serve has
+	// returned and can no longer read listenAPI.
+	prevListen := listenAPI
+	t.Cleanup(func() { listenAPI = prevListen })
 	binding, release, quit := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	listenAPI = func(network, addr string) (net.Listener, error) {
 		close(binding)
@@ -211,7 +214,10 @@ func TestServe_NotReadyAfterAPIServeFails(t *testing.T) {
 	}()
 	useStore(t, f, nil)
 
-	defer func(f func(string, string) (net.Listener, error)) { listenAPI = f }(listenAPI)
+	// A cleanup, not a defer: it runs after startServe's, once serve has
+	// returned and can no longer read listenAPI.
+	prevListen := listenAPI
+	t.Cleanup(func() { listenAPI = prevListen })
 	apiLn := make(chan net.Listener, 1)
 	listenAPI = func(network, addr string) (net.Listener, error) {
 		ln, err := net.Listen(network, addr)
@@ -238,8 +244,9 @@ func TestServe_NotReadyAfterAPIServeFails(t *testing.T) {
 	}()
 	wait(t, inAdmin, 5*time.Second, "the admin call")
 
-	// Closing the listener under Serve makes Accept fail for good, as fd
-	// exhaustion past its retries would.
+	// Closing the listener under Serve makes Accept fail for good, as any
+	// non-temporary Accept error would. (EMFILE is temporary on Linux:
+	// Serve retries it forever and the gateway stays ready.)
 	(<-apiLn).Close()
 	deadline := time.Now().Add(5 * time.Second)
 	for {

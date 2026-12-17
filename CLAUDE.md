@@ -218,7 +218,8 @@ tool policies, and writes an audit log.
   numbers; port 0 exempt), else startup stops; so does a failed bind.
   Binds before the API listener and logs "metrics listening"; shut down
   after the API. A metrics Serve error later is logged at ERROR and the
-  API keeps serving; API errors stay fatal. A provider panic is logged and
+  API keeps serving (in Kubernetes the probes then fail and the pod
+  restarts); API errors stay fatal. A provider panic is logged and
   recorded as a failure (500 unless a status was sent), then re-raised. The "unauthorized" WARN is rate-limited (one per
   10s, with a suppressed count) across all routes via one proxy.Auth.
 - ANTHROPIC_BASE_URL (optional): upstream override, default https://api.anthropic.com.
