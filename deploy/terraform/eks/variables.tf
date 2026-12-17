@@ -26,8 +26,9 @@ variable "admin_cidrs" {
   type        = list(string)
 
   validation {
-    condition     = length(var.admin_cidrs) > 0 && alltrue([for c in var.admin_cidrs : can(cidrhost(c, 0)) && !endswith(c, "/0")])
-    error_message = "admin_cidrs needs at least one valid CIDR, and never a /0: the API endpoint must not be open to the internet."
+    # cidrnetmask accepts only IPv4, which is all the endpoint takes.
+    condition     = length(var.admin_cidrs) > 0 && alltrue([for c in var.admin_cidrs : can(cidrnetmask(c)) && try(tonumber(split("/", c)[1]) >= 16, false)])
+    error_message = "admin_cidrs needs at least one IPv4 CIDR, each a /16 or narrower: the API endpoint must not be open to the internet."
   }
 }
 
@@ -38,7 +39,7 @@ variable "node_instance_type" {
 }
 
 variable "node_count" {
-  description = "Desired number of nodes; the group scales between 1 and node_count + 1."
+  description = "Desired number of nodes at creation; the group scales between 1 and node_count + 1. The node group ignores later changes to the desired size, so changing this afterwards only moves the maximum."
   type        = number
   default     = 2
 

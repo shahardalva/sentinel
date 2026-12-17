@@ -4,6 +4,9 @@ data "aws_availability_zones" "available" {
     name   = "opt-in-status"
     values = ["opt-in-not-required"]
   }
+  # Zones where EKS can't place a control plane. Zone names map to
+  # different physical zones per account; IDs don't.
+  exclude_zone_ids = ["use1-az3", "usw1-az2", "cac1-az3"]
 }
 
 locals {
@@ -16,7 +19,7 @@ locals {
 # which a demo doesn't need.
 module "vpc" {
   source  = "terraform-aws-modules/vpc/aws"
-  version = "~> 6.0"
+  version = "6.9.0"
 
   name = var.name
   cidr = "10.0.0.0/16"
@@ -35,7 +38,7 @@ module "vpc" {
 
 module "eks" {
   source  = "terraform-aws-modules/eks/aws"
-  version = "~> 21.0"
+  version = "21.30.2"
 
   name               = var.name
   kubernetes_version = var.kubernetes_version
@@ -50,15 +53,16 @@ module "eks" {
   # kubectl works right after. Nothing else is granted.
   enable_cluster_creator_admin_permissions = true
 
+  # The KMS key for secrets encryption: the shortest wait AWS allows
+  # once destroy schedules its deletion (the default is 30 days).
+  kms_key_deletion_window_in_days = 7
+
   vpc_id     = module.vpc.vpc_id
   subnet_ids = module.vpc.private_subnets
 
   addons = {
     vpc-cni = {
       # Before the nodes, so pods get IPs from the first boot.
-      before_compute = true
-    }
-    eks-pod-identity-agent = {
       before_compute = true
     }
     kube-proxy = {}

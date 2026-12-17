@@ -3,8 +3,10 @@ terraform {
 
   required_providers {
     aws = {
-      source  = "hashicorp/aws"
-      version = "~> 6.0"
+      source = "hashicorp/aws"
+      # Exact, like the modules: a later apply never picks up new
+      # defaults unreviewed. Bump on purpose.
+      version = "6.75.0"
     }
   }
 

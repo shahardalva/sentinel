@@ -10,8 +10,10 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 tf() { terraform -chdir=deploy/terraform/eks "$@"; }
 
-if [ -n "$(git status --porcelain)" ]; then
-	echo "deploy: commit or stash first; the image tag is the commit" >&2
+# Only what goes into the images: Terraform's lock file and the overlay
+# may change around them.
+if [ -n "$(git status --porcelain -- Dockerfile .dockerignore go.mod go.sum cmd internal)" ]; then
+	echo "deploy: commit or stash changes to the image sources first; the image tag is the commit" >&2
 	exit 1
 fi
 tag="$(git rev-parse --short=12 HEAD)"
@@ -22,7 +24,13 @@ gateway_repo="$(tf output -raw ecr_gateway_url)"
 mock_repo="$(tf output -raw ecr_mockupstream_url)"
 registry="${gateway_repo%%/*}"
 
-echo "== kubeconfig for $cluster in $region"
+local_dir=deploy/k8s/local
+mkdir -p "$local_dir/certs"
+
+# A kubeconfig of its own, so the user's current context (docker-desktop,
+# say) stays as it was, and nothing points at the cluster after destroy.
+export KUBECONFIG="$PWD/$local_dir/kubeconfig"
+echo "== kubeconfig for $cluster in $region: $KUBECONFIG"
 aws eks update-kubeconfig --region "$region" --name "$cluster"
 
 echo "== images, tag $tag"
@@ -42,10 +50,10 @@ push() { # repo target
 push "$gateway_repo" gateway
 push "$mock_repo" mockupstream
 
-echo "== overlay in deploy/k8s/local"
-local_dir=deploy/k8s/local
-mkdir -p "$local_dir/certs"
-# The mock's certificate names "mockupstream", its Service name.
+echo "== overlay in $local_dir"
+# The mock's certificate names "mockupstream", its Service name. Renewal
+# (within 7 days of expiry) replaces the CA too: the gateway pods on the
+# old CA answer 502 until their rollout ends.
 go run ./cmd/devcerts -dir "$local_dir/certs" -renew-within 168h
 # One client key per cluster, kept across deploys; never printed.
 if [ ! -s "$local_dir/api-keys" ]; then
@@ -86,18 +94,31 @@ kubectl -n sentinel rollout status deployment/gateway --timeout=5m
 kubectl -n sentinel get pods -o wide
 
 echo "== smoke test through kubectl port-forward"
-kubectl -n sentinel port-forward service/gateway 18081:8081 >/dev/null 2>&1 &
+pf_log="$local_dir/port-forward.log"
+kubectl -n sentinel port-forward service/gateway 18081:8081 >"$pf_log" 2>&1 &
 pf=$!
 trap 'kill "$pf" 2>/dev/null || true' EXIT
-for _ in $(seq 1 30); do
-	if curl -s -o /dev/null http://127.0.0.1:18081/; then break; fi
+# Ready when kubectl says it forwards, not when anything answers on the
+# port: something else may listen there.
+for i in $(seq 1 30); do
+	if ! kill -0 "$pf" 2>/dev/null; then
+		echo "port-forward exited:" >&2
+		cat "$pf_log" >&2
+		exit 1
+	fi
+	if grep -q "Forwarding from" "$pf_log"; then break; fi
+	if [ "$i" = 30 ]; then
+		echo "port-forward not ready after 30 s:" >&2
+		cat "$pf_log" >&2
+		exit 1
+	fi
 	sleep 1
 done
 key="$(cat "$local_dir/api-keys")"
-code="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18081/v1/messages \
+code="$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18081/v1/messages \
 	-H "x-api-key: $key" -H 'content-type: application/json' \
 	-d '{"model":"mock","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}')"
-bad="$(curl -s -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18081/v1/messages \
+bad="$(curl -s --max-time 10 -o /dev/null -w '%{http_code}' -X POST http://127.0.0.1:18081/v1/messages \
 	-H 'x-api-key: wrong' -H 'content-type: application/json' -d '{}')"
 echo "with the client key: $code (want 200); with a wrong key: $bad (want 401)"
 if [ "$code" != 200 ] || [ "$bad" != 401 ]; then

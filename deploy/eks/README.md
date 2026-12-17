@@ -21,7 +21,7 @@ so nothing reaches a real LLM API.
   (a tag is a commit), scan on push, last 10 images kept.
 
 In the cluster, namespace `sentinel` enforces the `restricted` Pod Security
-Standard. The gateway runs two replicas spread across zones, with a
+Standard. The gateway runs two replicas, spread across zones when the nodes allow (best effort), with a
 PodDisruptionBudget, rolling updates with `maxUnavailable: 0`, and the
 probes from `GET /livez` and `GET /readyz` (see the main README,
 Observability). A native `preStop` sleep keeps the listener open while the
@@ -35,8 +35,9 @@ NetworkPolicy for the metrics port, and remote Terraform state.
 ## Cost
 
 Roughly $0.25 an hour in `us-east-1` while it runs: the EKS control plane,
-two `t3.medium` nodes and the NAT gateway. Check current prices before you
-apply. Destroy it as soon as you're done. Destroying schedules the KMS key
+two `t3.medium` nodes and the NAT gateway, plus a little for the control
+plane's CloudWatch logs (the module keeps them 90 days; destroy deletes
+them). Check current prices before you apply. Destroy it as soon as you're done. Destroying schedules the KMS key
 for deletion after 7 days, which costs a few cents.
 
 ## Prerequisites
@@ -47,37 +48,57 @@ for deletion after 7 days, which costs a few cents.
 
 ## Run it
 
-Every command runs in Git Bash, from the repository root.
+Every command runs in **Git Bash** (the quoting doesn't work in
+PowerShell), from the repository root.
 
-1. Create the stack. It takes about 15 minutes; your IP becomes the only
-   address allowed to reach the API endpoint.
+1. Allow only your current IP to reach the cluster's API endpoint. The
+   file is gitignored; rewrite it if your IP changes.
+
+   ```bash
+   echo "admin_cidrs = [\"$(curl -s https://checkip.amazonaws.com)/32\"]" > deploy/terraform/eks/terraform.tfvars
+   ```
+
+2. Create the stack. It takes about 15 minutes; type `yes` after reading
+   the plan.
 
    ```bash
    terraform -chdir=deploy/terraform/eks init
    ```
 
    ```bash
-   terraform -chdir=deploy/terraform/eks apply -var "admin_cidrs=[\"$(curl -s https://checkip.amazonaws.com)/32\"]"
+   terraform -chdir=deploy/terraform/eks apply
    ```
 
-2. Deploy and smoke-test, on a clean tree (the image tag is the commit).
-   It ends with `smoke test passed`.
+3. Deploy and smoke-test. It ends with `smoke test passed`. Commit any
+   change to the image sources first: the image tag is the commit.
 
    ```bash
    deploy/eks/deploy.sh
    ```
 
-3. See it running:
+   It writes its own kubeconfig to `deploy/k8s/local/kubeconfig` and
+   leaves your current kubectl context alone. To use it in this shell:
+
+   ```bash
+   export KUBECONFIG="$PWD/deploy/k8s/local/kubeconfig"
+   ```
+
+4. See it running:
 
    ```bash
    kubectl -n sentinel get nodes,pods,svc -o wide
    ```
 
-4. Destroy everything:
+5. Destroy everything:
 
    ```bash
-   terraform -chdir=deploy/terraform/eks destroy -var "admin_cidrs=[\"$(curl -s https://checkip.amazonaws.com)/32\"]"
+   terraform -chdir=deploy/terraform/eks destroy
    ```
+
+The dev certificates are renewed within 7 days of expiry, CA included;
+during the rollout after a renewal the old gateway pods answer 502 until
+the new ones are up. Old generated Secrets stay in the namespace until it
+is deleted.
 
 ## Why these choices
 
