@@ -120,7 +120,17 @@ tool policies, and writes an audit log.
   cmd/benchguard refuses
   to run unless there is at least one "upstream enabled" line and each has
   exactly one base_url (logged as scheme://host:port), equal to
-  https://mockupstream:9090; a line it can't read refuses too. BENCH_API
+  https://mockupstream:9090; a line it can't read refuses too. After k6,
+  cmd/benchverdict rejects the run (exit 1, one "bench rejected:" line)
+  unless gateway-bench's own counters show 0 fail_open, allowed equal to
+  k6's http_reqs count, no other outcome, and its log has "listening" and
+  no "redis not reachable at startup"; missing or unreadable metrics
+  reject too. A clean run prints "bench clean: N requests, N allowed, 0
+  fail_open" and exits with k6's status. k6 runs as k6-gateway (extends
+  k6, volume k6-out on /home/k6): K6_SUMMARY_EXPORT writes a per-run
+  summary file there, then bench/k6/gateway-verdict.js prints it with
+  gateway-bench:9464/metrics between markers, from the compose network (no
+  published port). BENCH_API
   ("anthropic" or "openai"), BENCH_UPSTREAM (a bare name such as
   mockcompat, never a path: Git Bash rewrites a leading "/"), DURATION_S
   and STREAM pass through.
@@ -238,8 +248,27 @@ tool policies, and writes an audit log.
   startup. After 5 Redis failures in a row a circuit breaker skips Redis
   for 5s and applies the fail mode at once, then lets one request try
   again; opening and closing are logged. Only that probe can close it.
+  A failure counts only if its call started after the last counted one
+  ended (one stall = one failure; only counted ones move that line).
+  Connection errors (isConnError: EOF, reset, aborted, broken pipe,
+  net.ErrClosed; never an OpError "dial", though a failed TLS handshake
+  or HELLO on a new connection can be one) don't count up to connSlack =
+  PoolSize/(MaxRetries+1) since the last success, and a probe getting
+  one is released; past it they count and a probe rearms the cooldown.
+  NewClient sets MaxRetries 1 and no retry backoff (overrides the URL).
   When every Redis connection stays busy for the 50 ms, the request gets
-  the fail mode but the breaker doesn't count it. A client that disconnects
+  the fail mode but the breaker doesn't count it. The 50 ms is the call's
+  context; new connections are dialed outside it (ratelimit.PoolDialTimeout
+  2 s per attempt), no MinIdleConns. At startup, after the ping,
+  startRateLimit runs ratelimit.WarmUp for min(WarmConns 16, pool size)
+  (PING on each, reads at 2 s, at most 5 s, on serve's ctx): INFO "redis
+  pool warm" ready=N, or WARN "redis pool warm-up incomplete" with ready
+  and want, and startup goes on; a failed ping skips it. A signal during
+  either logs INFO "startup interrupted" (step "redis ping" or "redis
+  warm-up"). go-redis doesn't check idle TLS connections; the connection
+  error slack covers a restart under a full warm pool. NewClient
+  disables go-redis maint notifications (auto mode races across
+  concurrent Conn handshakes). A client that disconnects
   during the check is logged as 499, not as a Redis failure.
 
 Under Docker Compose the gateway reads ANTHROPIC_API_KEY, OPENAI_API_KEY,

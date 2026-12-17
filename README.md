@@ -274,7 +274,7 @@ All configuration comes from environment variables. Secrets are never read from 
 | `SENTINEL_UPSTREAM_CA_FILE` | No | | PEM file of extra CA certificates to trust for the upstream connections, added to the system trust store. For a private or dev CA (see `cmd/devcerts`). Applies to every enabled upstream. Every PEM block must be a valid certificate; the gateway refuses to start if the file is missing, holds none, or holds anything else. The CAs are trusted for whatever hosts the base URLs name, including the defaults; the gateway logs a warning for each enabled upstream left on its public default (`api.anthropic.com`, `api.openai.com`), since anyone holding the CA's key could then impersonate that API. Does not relax the `https` rule. |
 | `SENTINEL_REDIS_URL` | No | | Redis for per-key rate limiting, as `redis://[:password@]host:port/db` or `rediss://` for TLS. Unset turns rate limiting off, and the gateway logs that at startup. A malformed URL stops startup. An unreachable Redis at startup is only a warning. |
 | `SENTINEL_RATE_LIMIT_RPM` | No | `60` | Requests per minute per client key. Also the burst: a full bucket holds a minute's worth. Must be a positive integer. |
-| `SENTINEL_RATE_LIMIT_FAIL_MODE` | No | `open` | What happens when Redis can't answer within 50 ms. `open` lets the request through and logs a `WARN`, at most once per 10 seconds. `closed` answers `503`. After 5 failures in a row, a circuit breaker skips Redis for 5 seconds and applies the fail mode at once, then lets one request try Redis again. See [ADR 0002](docs/adr/0002-rate-limiting.md). |
+| `SENTINEL_RATE_LIMIT_FAIL_MODE` | No | `open` | What happens when Redis can't answer within 50 ms. `open` lets the request through and logs a `WARN`, at most once per 10 seconds. `closed` answers `503`. After 5 failures in a row (calls that fail together count once), a circuit breaker skips Redis for 5 seconds and applies the fail mode at once, then lets one request try Redis again. See [ADR 0002](docs/adr/0002-rate-limiting.md). |
 
 An upstream key that is set while its upstream is not listed, such as `OPENAI_API_KEY` with the default list, is not used; the gateway logs a `WARN` saying so at startup.
 
@@ -288,6 +288,7 @@ Built-in limits:
 | Concurrent upstream requests | 128 (`SENTINEL_MAX_CONCURRENT`) | Bounds memory and upstream connections |
 | Rate limit | 60 requests/min per key (`SENTINEL_RATE_LIMIT_RPM`) | Stops one key from using the whole budget. Off without `SENTINEL_REDIS_URL` |
 | Redis call timeout | 50 ms | A slow Redis adds at most this much to a request |
+| Redis warm-up | 16 connections, 2 s per dial | Set up at startup, before serving (at most 5 s), so the first requests don't dial within their 50 ms |
 | Body read timeout | 2 min | Bounds slow uploads |
 | Time to first byte | 10 min | Non-streaming requests send nothing until generation finishes |
 | Stream idle timeout | 60 s | Aborts a stream that stops producing data |
@@ -512,13 +513,15 @@ Traces are not exported yet; see [Known limitations](#known-limitations). The de
 
 ## Performance
 
-Load tests against a mock upstream measure the time the gateway itself adds to each request.
+Load tests against a mock upstream (100 ms per request) measure the time the gateway itself adds to each request, including its Redis rate-limit call. Overhead from two run pairs on 2026-10-29, as the range over both:
 
-- Median gateway overhead is about 1 ms or less at every tested rate up to 1000 req/s.
-- p99 spikes moved between runs, which points at the shared test machine rather than a fixed cost in the gateway.
-- In one of two runs at 1000 req/s, the concurrency cap shed 0.22% of requests with `503`.
+| Rate | p50 overhead | p99 overhead |
+| --- | --- | --- |
+| 100 req/s | +0.76 to +0.96 ms | +0.98 to +2.61 ms |
+| 500 req/s | +0.81 to +0.88 ms | +1.16 to +1.21 ms |
+| 1000 req/s | +0.61 to +0.70 ms | +1.91 to +2.76 ms |
 
-Full numbers are in [bench/RESULTS.md](bench/RESULTS.md). To reproduce them, see [bench/README.md](bench/README.md).
+Each pair runs k6 straight at the mock, then through the gateway, in Docker Compose on one machine, and every gateway run is checked against the gateway's own rate-limit counters (no `fail_open`, every request allowed exactly once); a run that fails the check is rejected. One of three was. Full numbers, the rejected run and the limits are in [bench/RESULTS.md](bench/RESULTS.md); to reproduce them, see [bench/README.md](bench/README.md).
 
 ## Design decisions
 
@@ -607,7 +610,7 @@ The tests exercise behavior end to end against fake upstream servers, including:
 - a mid-stream upstream failure and a client disconnect mid-stream
 - oversized bodies, declared and actual, and a slow body that must not hold a slot
 - the concurrency cap returning `503`
-- rate limiting: under and over the limit with the right `Retry-After`, refill over time, separate buckets per key, only a hash of the key in Redis, a `429` before the body is read, Redis down in fail-open and fail-closed mode, a stalled Redis cut off by the timeout, and the circuit breaker opening, probing and closing
+- rate limiting: under and over the limit with the right `Retry-After`, refill over time, separate buckets per key, only a hash of the key in Redis, a `429` before the body is read, Redis down in fail-open and fail-closed mode, a stalled Redis cut off by the timeout, a burst right after startup against a Redis whose connections take longer than the timeout to set up (all succeed once the pool is warmed), a warm-up cut off by its bound or a signal, a signal during the startup ping, and the circuit breaker opening, probing and closing; one stall failing many calls at once counting once, a Redis restart under a full warm pool not opening it, and an endpoint that accepts and closes connections (plain, reset, `maxclients`, TLS) opening it within a bounded number of calls and connections
 - the upstream rejecting the gateway's key
 - response header filtering and `anthropic-version` validation
 - a stub provider that breaks its contract (no response, no body, a `1xx` or `3xx` status, a status over `599`) answered with `502`, its body closed; `RequestError` statuses outside `4xx`, and `401`, `407`, `429` and `499`, becoming `400`; hop-by-hop headers, including ones named in `Connection`, stripped whatever the provider returns; and a provider's lowercase `x-request-id` never reaching the client beside the gateway's own
