@@ -81,8 +81,9 @@ tool policies, and writes an audit log.
   body stays valid: token classes hold no quote or backslash, a private
   key never spans a quote, and a match never starts inside an escape
   (backslash parity; \n, \r, \t, \b, \f, \uXXXX). Overlaps merge.
-  Candidates come from literal prefixes (via '_'/'-' bytes, or substring
-  search); hand-written matchers read a bounded number of bytes, and a
+  Candidates come from literal prefixes (one pass per '_'/'-' byte shared
+  by all recognizers, or substring search), tried as found, never
+  collected; hand-written matchers read a bounded number of bytes, and a
   recognizer skips candidates inside a token it matched or a run it saw
   fail. No regexp. TestScan_LinearWork bounds bytes read per body byte.
   Not found: \uXXXX-escaped secrets, secrets split across strings, a

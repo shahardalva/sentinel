@@ -297,6 +297,15 @@ func TestScan_OverlapsMerge(t *testing.T) {
 	}
 }
 
+// Each AWS prefix is its own pass: a key found in a later pass may come
+// before one found in an earlier pass.
+func TestScan_LaterPassFindsEarlierKey(t *testing.T) {
+	b := body("ASIA" + awsSuffix + " then " + awsKey)
+	if got := Scan(b); len(got) != 2 {
+		t.Errorf("findings %+v, want both keys", got)
+	}
+}
+
 func TestScan_SeveralInOrderAndRepeats(t *testing.T) {
 	b := body(githubPAT + " and " + awsKey + ` and\n` + stripe + " " + awsKey)
 	var types []string

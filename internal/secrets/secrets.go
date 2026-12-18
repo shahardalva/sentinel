@@ -11,8 +11,9 @@
 // (1 KB for the variable-length formats).
 //
 // Candidates come from literal prefixes: the ones holding '_' or '-' are
-// found from those bytes, rare in prose, the others by substring search.
-// Each candidate runs a hand-written matcher that reads a bounded number
+// found from those bytes, rare in prose, in one pass per byte shared by
+// every recognizer; the others by substring search. Candidates are tried
+// as they are found, never collected. Each candidate runs a hand-written matcher that reads a bounded number
 // of bytes, and a recognizer skips its candidates inside a token it has
 // already matched, or inside a run it has already seen fail. Regular
 // expressions are not used: an unanchored one over a large body falls
@@ -47,18 +48,32 @@ type recognizer struct {
 	typ      string
 	prefixes []string
 	match    func(b []byte, start int, st *scanState) result
-
-	// From prefixes, in init: the ones found by substring search, and the
-	// others grouped by their first separator byte.
-	plain []string
-	bySep []sepGroup
 }
 
-type sepGroup struct {
-	sep      byte
-	prefixes []string
-	offsets  []int // of sep in each prefix
+// entry is one recognizer prefix, with the offset of its first separator
+// byte ('-' or '_'; -1 for none).
+type entry struct {
+	rec    int
+	prefix string
+	off    int
 }
+
+// Built in init from recognizers. bySep[k] holds the prefixes whose first
+// separator is seps[k], by offset descending: a hit then yields its
+// candidates in increasing order, and so does the whole pass, since no
+// prefix holds its separator before off. plain holds the others.
+var (
+	seps  = [...]byte{'-', '_'}
+	bySep [len(seps)][]entry
+	plain []entry
+
+	// before[k][c]: some prefix in bySep[k] has c right before its
+	// separator. atStart[k]: where its prefixes that start with the
+	// separator begin, at the end of bySep[k]. On a hit after any other
+	// byte only those are tried: most separators in prose need no more.
+	before  [len(seps)][256]bool
+	atStart [len(seps)]int
+)
 
 // Byte classes.
 var alnumC, lowerC, digitC, upperB32C, base64urlC, slackC, hexC, pemWordC [256]bool
@@ -77,21 +92,26 @@ func init() {
 		hexC[c] = digit || 'a' <= c && c <= 'f' || 'A' <= c && c <= 'F'
 		pemWordC[c] = upper || digit || c == ' '
 	}
-	for i := range recognizers {
-		r := &recognizers[i]
-		for _, p := range r.prefixes {
-			j := strings.IndexAny(p, "_-")
-			if j < 0 {
-				r.plain = append(r.plain, p)
+	for ri := range recognizers {
+		for _, p := range recognizers[ri].prefixes {
+			e := entry{rec: ri, prefix: p, off: strings.IndexAny(p, "_-")}
+			if e.off < 0 {
+				plain = append(plain, e)
 				continue
 			}
-			g := slices.IndexFunc(r.bySep, func(g sepGroup) bool { return g.sep == p[j] })
-			if g < 0 {
-				r.bySep = append(r.bySep, sepGroup{sep: p[j]})
-				g = len(r.bySep) - 1
+			k := bytes.IndexByte(seps[:], p[e.off])
+			bySep[k] = append(bySep[k], e)
+		}
+	}
+	for k := range bySep {
+		slices.SortStableFunc(bySep[k], func(x, y entry) int { return y.off - x.off })
+		atStart[k] = len(bySep[k])
+		for i, e := range bySep[k] {
+			if e.off > 0 {
+				before[k][e.prefix[e.off-1]] = true
+			} else if atStart[k] == len(bySep[k]) {
+				atStart[k] = i
 			}
-			r.bySep[g].prefixes = append(r.bySep[g].prefixes, p)
-			r.bySep[g].offsets = append(r.bySep[g].offsets, j)
 		}
 	}
 }
@@ -116,7 +136,7 @@ const (
 
 // recognizers are in Types order. Formats are the providers' documented
 // ones, loosened where lengths have changed over time.
-var recognizers = []recognizer{
+var recognizers = [...]recognizer{
 	{typ: "anthropic_api_key", prefixes: []string{"sk-ant-"}, match: matchAnthropic},
 	{typ: "aws_access_key_id", prefixes: []string{"AKIA", "ASIA", "ABIA", "ACCA"}, match: matchAWS},
 	{typ: "github_token", prefixes: []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_"}, match: matchGitHub},
@@ -342,34 +362,57 @@ func Scan(b []byte) []Finding {
 	return fs
 }
 
+// scanner is one Scan's state.
+type scanner struct {
+	b     []byte
+	st    scanState
+	until [len(recognizers)]int // per recognizer: skip candidates before it
+	found []Finding
+}
+
 // scan is Scan, also returning the bytes it read.
 func scan(b []byte) ([]Finding, int) {
-	var (
-		found []Finding
-		st    scanState
-		cands []int
-	)
-	for i := range recognizers {
-		r := &recognizers[i]
-		cands = r.candidates(b, cands[:0], &st.work)
-		until := 0
-		for _, s := range cands {
-			st.work++
-			if s < until || !leftBoundary(b, s) {
-				continue
+	sc := scanner{b: b}
+	for k, sep := range seps {
+		for i := 0; ; {
+			j := bytes.IndexByte(b[i:], sep)
+			if j < 0 {
+				sc.st.work += len(b) - i
+				break
 			}
-			res := r.match(b, s, &st)
-			st.work += max(res.seen-s, 1)
-			if res.end > s {
-				found = append(found, Finding{Type: r.typ, Start: s, End: res.end})
-				until = res.end
-			} else {
-				until = max(until, res.skip)
+			sc.st.work += j + 1
+			at := i + j
+			entries := bySep[k]
+			if at > 0 && !before[k][b[at-1]] {
+				entries = entries[atStart[k]:]
 			}
+			for _, e := range entries {
+				sc.st.work++
+				if s := at - e.off; s >= 0 && b[s] == e.prefix[0] && hasPrefixAt(b, s, e.prefix) {
+					sc.candidate(e.rec, s)
+				}
+			}
+			i = at + 1
 		}
 	}
+	// Each plain prefix is its own ordered pass, so the recognizer's skip
+	// starts over: a later pass may find earlier candidates.
+	for _, e := range plain {
+		sc.until[e.rec] = 0
+		for i := 0; ; {
+			j := bytes.Index(b[i:], []byte(e.prefix))
+			if j < 0 {
+				sc.st.work += len(b) - i
+				break
+			}
+			sc.st.work += j + 1
+			sc.candidate(e.rec, i+j)
+			i += j + 1
+		}
+	}
+	found := sc.found
 	if len(found) == 0 {
-		return nil, st.work
+		return nil, sc.st.work
 	}
 	slices.SortFunc(found, func(x, y Finding) int {
 		if x.Start != y.Start {
@@ -385,47 +428,31 @@ func scan(b []byte) ([]Finding, int) {
 			out = append(out, f)
 		}
 	}
-	return out, st.work
+	return out, sc.st.work
 }
 
-// candidates appends to dst, sorted and without repeats, every offset
-// where one of r's prefixes starts.
-func (r *recognizer) candidates(b []byte, dst []int, work *int) []int {
-	for _, p := range r.plain {
-		for i := 0; ; {
-			j := bytes.Index(b[i:], []byte(p))
-			if j < 0 {
-				*work += len(b) - i
-				break
-			}
-			*work += j + 1
-			dst = append(dst, i+j)
-			i += j + 1
-		}
+func hasPrefixAt(b []byte, s int, p string) bool {
+	return len(b)-s >= len(p) && string(b[s:s+len(p)]) == p
+}
+
+// candidate tries recognizer ri at s. A recognizer's candidates come in
+// increasing order within a pass, so one that starts inside a token it
+// matched, or a run it saw fail, is skipped; the same offset twice is
+// skipped too.
+func (sc *scanner) candidate(ri, s int) {
+	sc.st.work++
+	if s < sc.until[ri] || !leftBoundary(sc.b, s) {
+		return
 	}
-	for _, g := range r.bySep {
-		for i := 0; ; {
-			j := bytes.IndexByte(b[i:], g.sep)
-			if j < 0 {
-				*work += len(b) - i
-				break
-			}
-			*work += j + 1
-			at := i + j
-			for k, p := range g.prefixes {
-				if s := at - g.offsets[k]; s >= 0 && bytes.HasPrefix(b[s:], []byte(p)) {
-					dst = append(dst, s)
-				}
-			}
-			*work += len(g.prefixes)
-			i = at + 1
-		}
+	r := &recognizers[ri]
+	res := r.match(sc.b, s, &sc.st)
+	sc.st.work += max(res.seen-s, 1)
+	if res.end > s {
+		sc.found = append(sc.found, Finding{Type: r.typ, Start: s, End: res.end})
+		sc.until[ri] = res.end
+	} else {
+		sc.until[ri] = max(sc.until[ri], res.skip, s+1)
 	}
-	if len(r.prefixes) > 1 {
-		slices.Sort(dst)
-		dst = slices.Compact(dst)
-	}
-	return dst
 }
 
 // leftBoundary reports whether a token may start at b[i]: at the start,

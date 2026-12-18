@@ -40,19 +40,28 @@ func BenchmarkScan(b *testing.B) {
 	}
 }
 
-// A body built to make the scanner work: every prefix, many times, never
-// a whole secret. The cost must stay linear in the size.
+// Bodies built to make the scanner work: every prefix, many times, never
+// a whole secret, and runs of the separator bytes every candidate search
+// starts from. The cost must stay linear in the size.
 func BenchmarkScan_Adversarial(b *testing.B) {
-	unit := "AKIA" + strings.Repeat("A", 20) + " xAKIA" + strings.Repeat("B", 16) + " ghp_short sk-ant-ab12-x sk-proj-abcdefgh snl_x xoxb-1-x xoxb- sk_live_x github_pat_ " +
+	mixedUnit := "AKIA" + strings.Repeat("A", 20) + " xAKIA" + strings.Repeat("B", 16) + " ghp_short sk-ant-ab12-x sk-proj-abcdefgh snl_x xoxb-1-x xoxb- sk_live_x github_pat_ " +
 		"-----BEGIN PRIVATE KEY-----\\nabc "
-	for _, size := range []int{32 << 10, 1 << 20} {
-		body := body(strings.Repeat(unit, size/len(unit)+1)[:size])
-		b.Run(fmt.Sprintf("%dKB", size>>10), func(b *testing.B) {
-			b.SetBytes(int64(len(body)))
-			b.ReportAllocs()
-			for b.Loop() {
-				_ = Scan(body)
-			}
-		})
+	for _, tt := range []struct{ name, unit string }{
+		{"mixed", mixedUnit},
+		{"hyphens", "-"},
+		{"underscores", "_"},
+		{"sk-", "sk-"},
+		{"snl_", "snl_"},
+	} {
+		for _, size := range []int{32 << 10, 1 << 20} {
+			body := body(strings.Repeat(tt.unit, size/len(tt.unit)+1)[:size])
+			b.Run(fmt.Sprintf("%s/%dKB", tt.name, size>>10), func(b *testing.B) {
+				b.SetBytes(int64(len(body)))
+				b.ReportAllocs()
+				for b.Loop() {
+					_ = Scan(body)
+				}
+			})
+		}
 	}
 }
