@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/shahardalva/sentinel/internal/proxy"
+	"github.com/shahardalva/sentinel/internal/secrets"
 )
 
 const dashboardFile = "../../observability/grafana/dashboards/sentinel.json"
@@ -26,13 +27,15 @@ func scrape(t *testing.T) string {
 	}
 	t.Cleanup(func() { m.Shutdown(context.Background()) })
 	ctx := context.Background()
-	all := proxy.StageRateLimit | proxy.StageReadBody | proxy.StageUpstreamTTFB | proxy.StageStream
+	all := proxy.StageRateLimit | proxy.StageReadBody | proxy.StageScan | proxy.StageUpstreamTTFB | proxy.StageStream
 	for _, info := range []proxy.RequestInfo{
 		{Status: 200, RateLimit: proxy.RateLimitAllowed, Ran: all, Total: 120 * ms, UpstreamTTFB: 100 * ms},
 		{Status: 502, Failed: true, Phase: proxy.PhaseUpstream, RateLimit: proxy.RateLimitFailOpen, Ran: all &^ proxy.StageStream},
 		{Status: 429, Failed: true, Phase: proxy.PhaseRateLimit, RateLimit: proxy.RateLimitLimited, Ran: proxy.StageRateLimit},
 		{Status: 503, Failed: true, Phase: proxy.PhaseRateLimit, RateLimit: proxy.RateLimitFailClosed, Ran: proxy.StageRateLimit},
 		{Status: 503, Failed: true, Phase: proxy.PhaseAdmit, RateLimit: proxy.RateLimitAllowed, Ran: proxy.StageRateLimit | proxy.StageReadBody},
+		{Status: 400, Failed: true, Phase: proxy.PhaseScan, RateLimit: proxy.RateLimitAllowed, Ran: proxy.StageRateLimit | proxy.StageReadBody | proxy.StageScan,
+			Secrets: []secrets.Finding{{Type: "aws_access_key_id"}}, SecretsAction: proxy.SecretsBlock},
 	} {
 		info.Upstream, info.Protocol = "anthropic", "anthropic"
 		m.RecordRequest(ctx, info)
@@ -197,5 +200,13 @@ func TestKeysStale_PrometheusName(t *testing.T) {
 	exposition := scrape(t)
 	if !metricNames(exposition)["sentinel_auth_keys_stale"] {
 		t.Errorf("scrape has no sentinel_auth_keys_stale:\n%s", exposition)
+	}
+}
+
+func TestSecretsDetected_PrometheusName(t *testing.T) {
+	exposition := scrape(t)
+	want := `sentinel_secrets_detected_total{action="block",otel_scope_name=`
+	if !metricNames(exposition)["sentinel_secrets_detected_total"] || !strings.Contains(exposition, want) {
+		t.Errorf("scrape has no sentinel_secrets_detected_total with an action label:\n%s", exposition)
 	}
 }

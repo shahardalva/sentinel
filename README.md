@@ -64,6 +64,7 @@ Sentinel addresses these at the network layer, so applications don't need to cha
 - On the OpenAI route no client header is forwarded at all. `OpenAI-Organization` and `OpenAI-Project` choose who is billed, so a client never gets to set them; `OpenAI-Beta` and the SDKs' `X-Stainless-*` headers are dropped too.
 - Upstream response headers pass through an allowlist. Organization and project IDs, cookies and CDN headers are dropped. Hop-by-hop headers are stripped again in the core, whatever a provider passes on.
 - Upstream error bodies pass through with account identifiers and keys redacted (API keys, OpenAI organization and project IDs, Anthropic workspace and API key IDs, and any UUID); one the provider can't parse, or that doesn't arrive within 10 seconds, is replaced or answered with `502`. See [Error responses](#error-responses).
+- Credentials in request bodies are redacted before they leave the network: AWS access key IDs, GitHub, Anthropic, OpenAI, Slack and Stripe keys, PEM and PGP private keys, and Sentinel's own client keys. Each becomes `[REDACTED:<type>]` and the JSON stays valid. `SENTINEL_SECRETS_MODE=block` rejects such a request with `400` instead, and `off` turns the scan off. The scan reads the raw body once, without regular expressions, at about 6 GB/s on a clean body.
 - Per-key rate limiting in Redis: a token bucket per client key, answered with `429` and `Retry-After` before the body is read. Redis stores only a SHA-256 digest of each key.
 - Early rejections (400 for an unclean path, 401, 413, 415, 429, 503, 404/405) close the connection with a bounded read deadline, so a client can't hold a connection open by stalling mid-body.
 - `anthropic-version` must be a real `YYYY-MM-DD` date. `anthropic-beta` values with control characters are rejected.
@@ -277,6 +278,7 @@ All configuration comes from environment variables. Secrets are never read from 
 | `SENTINEL_UPSTREAM_CA_FILE` | No | | PEM file of extra CA certificates to trust for the upstream connections, added to the system trust store. For a private or dev CA (see `cmd/devcerts`). Applies to every enabled upstream. Every PEM block must be a valid certificate; the gateway refuses to start if the file is missing, holds none, or holds anything else. The CAs are trusted for whatever hosts the base URLs name, including the defaults; the gateway logs a warning for each enabled upstream left on its public default (`api.anthropic.com`, `api.openai.com`), since anyone holding the CA's key could then impersonate that API. Does not relax the `https` rule. |
 | `SENTINEL_REDIS_URL` | No | | Redis for per-key rate limiting, as `redis://[:password@]host:port/db` or `rediss://` for TLS. Unset turns rate limiting off, and the gateway logs that at startup. A malformed URL stops startup. An unreachable Redis at startup is only a warning. |
 | `SENTINEL_RATE_LIMIT_RPM` | No | `60` | Requests per minute per client key. Also the burst: a full bucket holds a minute's worth. Must be a positive integer. |
+| `SENTINEL_SECRETS_MODE` | No | `redact` | What to do with credentials found in a request body. `redact` replaces each with `[REDACTED:<type>]` and forwards the request; `block` answers `400` naming the types (never the values) and forwards nothing; `off` forwards bodies unscanned. Anything else stops startup. |
 | `SENTINEL_RATE_LIMIT_FAIL_MODE` | No | `open` | What happens when Redis can't answer within 50 ms. `open` lets the request through and logs a `WARN`, at most once per 10 seconds. `closed` answers `503`. After 5 failures in a row (calls that fail together count once), a circuit breaker skips Redis for 5 seconds and applies the fail mode at once, then lets one request try Redis again. See [ADR 0002](docs/adr/0002-rate-limiting.md). |
 
 An upstream key that is set while its upstream is not listed, such as `OPENAI_API_KEY` with the default list, is not used; the gateway logs a `WARN` saying so at startup.
@@ -387,16 +389,17 @@ Nothing is ever deleted: a disabled tenant and a revoked key keep their rows, wi
 
 ## Request lifecycle
 
-Each request moves through six stages. Every stage can end the request, and each one is timed.
+Each request moves through seven stages. Every stage can end the request, and each one is timed.
 
 1. **Auth.** Match the client key in constant time. Strip credential headers.
 2. **Rate limit.** Take a token from the key's bucket in Redis, or answer `429`. Runs before the body is read, so a rejected request costs one Redis call and no upload.
 3. **Intake.** Reject compressed bodies and oversized declared lengths, then read the body under a deadline.
-4. **Admission.** Take a concurrency slot, or shed load with `503`.
-5. **Provider.** Validate provider headers, attach the gateway's credentials, forward, and filter the response headers.
-6. **Stream relay.** Copy the response to the client, flushing every chunk, with idle and write deadlines.
+4. **Credential scan.** Find credentials in the body and redact them, or answer `400` in block mode. Runs before admission, so a blocked request takes no slot.
+5. **Admission.** Take a concurrency slot, or shed load with `503`.
+6. **Provider.** Validate provider headers, attach the gateway's credentials, forward, and filter the response headers.
+7. **Stream relay.** Copy the response to the client, flushing every chunk, with idle and write deadlines.
 
-The logged timings map to these stages: `rate_limit_us` for the Redis call, `read_body_ms` for intake, `upstream_ttfb_ms` until the provider's response headers arrive, and `stream_ms` for the relay. For an upstream error, `upstream_ttfb_ms` also includes reading the error body, which the provider does before it hands the response on.
+The logged timings map to these stages: `rate_limit_us` for the Redis call, `read_body_ms` for intake, `scan_us` for the credential scan, `upstream_ttfb_ms` until the provider's response headers arrive, and `stream_ms` for the relay. For an upstream error, `upstream_ttfb_ms` also includes reading the error body, which the provider does before it hands the response on.
 
 ## Error responses
 
@@ -416,6 +419,7 @@ On `/v1/chat/completions` it is the OpenAI API's shape:
 | --- | --- | --- | --- |
 | 400 | `invalid_request_error` | `invalid_request_error` / `null` | Body can't be read, or a provider header is invalid |
 | 400 | plain text | plain text | The path isn't already clean: a double slash, a `.` or `..` segment, or a trailing slash (`//v1/messages`, `/xai/./v1/chat/completions`). Answered before routing, with `Connection: close`, never with a redirect to the cleaned path |
+| 400 | `invalid_request_error` | `invalid_request_error` / `null` | The body holds credentials and `SENTINEL_SECRETS_MODE=block`. The message names their types, never their values |
 | 401 | `authentication_error` | `invalid_request_error` / `invalid_api_key` | Missing or unknown gateway key |
 | 408 | `timeout_error` | `timeout_error` / `null` | Request body not received in time |
 | 413 | `request_too_large` | `invalid_request_error` / `request_too_large` | Body larger than the limit, declared or actual |
@@ -478,8 +482,9 @@ curl -s http://127.0.0.1:9464/metrics | grep '^sentinel_'
 | --- | --- | --- | --- |
 | `sentinel_requests_total` | counter | `upstream`, `protocol`, `status_class`, `phase` | Requests that passed authentication. `status_class` is `2xx`, `4xx`, `5xx`, or `499` for a client that went away. `phase` is set only on failure, as in the log. |
 | `sentinel_request_duration_seconds` | histogram | `upstream`, `protocol`, `status_class` | The whole request, as `latency_ms`. Buckets from 50 ms to 600 s. |
-| `sentinel_gateway_overhead_seconds` | histogram | `upstream`, `protocol` | The time the gateway added to a forwarded request: total minus `read_body`, `upstream_ttfb` and `stream`. The [Performance](#performance) headline, live. Buckets from 50 µs to 1 s. |
-| `sentinel_stage_duration_seconds` | histogram | `stage` | Each stage that ran: `rate_limit`, `read_body`, `upstream_ttfb`, `stream`. Buckets from 100 µs to 10 s. |
+| `sentinel_gateway_overhead_seconds` | histogram | `upstream`, `protocol` | The time the gateway added to a forwarded request: total minus `read_body`, `upstream_ttfb` and `stream`, so it includes the credential scan. The [Performance](#performance) headline, live. Buckets from 50 µs to 1 s. |
+| `sentinel_stage_duration_seconds` | histogram | `stage` | Each stage that ran: `rate_limit`, `read_body`, `scan`, `upstream_ttfb`, `stream`. Buckets from 100 µs to 10 s. |
+| `sentinel_secrets_detected_total` | counter | `type`, `action` | Credentials found in request bodies: `type` is one of the eight the scanner knows, `action` is `redact` or `block`. |
 | `sentinel_ratelimit_decisions_total` | counter | `outcome` | One per request: `allowed`, `limited` (429), `fail_open`, `fail_closed` (503) or `not_checked`. |
 | `sentinel_auth_rejections_total` | counter | | Requests rejected with `401`. |
 | `sentinel_admission_in_use`, `sentinel_admission_limit` | gauge | | Concurrency slots taken, and `SENTINEL_MAX_CONCURRENT`. |
@@ -563,7 +568,7 @@ sentinel/
 ├── internal/ratelimit/       # per-key rate limiting
 │   ├── ratelimit.go          #   token bucket as an atomic Redis Lua script
 │   └── breaker.go            #   circuit breaker around Redis
-├── internal/secrets/         # finds and redacts credentials in request bodies (not wired in yet)
+├── internal/secrets/         # finds and redacts credentials in request bodies
 ├── internal/proxy/           # provider-agnostic core
 │   ├── admission.go          #   concurrency cap shared by all routes
 │   ├── auth.go               #   gateway key authentication
@@ -642,6 +647,7 @@ The tests exercise behavior end to end against fake upstream servers, including:
 - The `401` message says `invalid x-api-key` on both routes, even when the client sent its key as `Authorization: Bearer`.
 - Azure OpenAI, Amazon Bedrock and Google Vertex AI need their own authentication schemes and are not supported.
 - An error event inside an SSE stream, after the `200` has been sent, is passed through as-is, so it is not redacted like an error body. Account identifiers are recognized by pattern only (API keys starting `sk-`, OpenAI organization and project IDs, Anthropic workspace and API key IDs, UUIDs with or without hyphens); another provider's identifier in another form passes, as does one written with look-alike Unicode characters or split across fields.
+- Only request bodies are scanned for credentials. Responses and streamed events are not, and neither are headers or query strings. A credential written with `\uXXXX` escapes, split across JSON strings, or in a format the scanner doesn't know passes unchanged.
 - Request body fields that choose billing or retention, such as OpenAI's `service_tier` and `store`, reach the upstream unchanged until the policy stage lands.
 - `X-Ratelimit-*` response headers show the shared upstream account's quota, not the client's own, until per-key limits exist.
 - Tools whose vendor routes model traffic through its own servers (Cursor, for example) can't be pointed at a gateway on loopback, and only the parts of a tool that honor a custom base URL pass through the gateway at all.

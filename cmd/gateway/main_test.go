@@ -417,6 +417,27 @@ func TestLoadConfig_RateLimit(t *testing.T) {
 	}
 }
 
+func TestLoadConfig_SecretsMode(t *testing.T) {
+	base := map[string]string{"ANTHROPIC_API_KEY": "sk", "SENTINEL_API_KEYS": "k1"}
+	for value, want := range map[string]proxy.SecretsMode{"": proxy.SecretsRedact, "redact": proxy.SecretsRedact, " off ": proxy.SecretsOff, "block": proxy.SecretsBlock} {
+		vars := maps.Clone(base)
+		vars["SENTINEL_SECRETS_MODE"] = value
+		cfg, err := loadConfig(env(vars))
+		if err != nil || cfg.secretsMode != want {
+			t.Errorf("%q: mode %v, err %v; want %v", value, cfg.secretsMode, err, want)
+		}
+	}
+	cfg, err := loadConfig(env(base))
+	if err != nil || cfg.secretsMode != proxy.SecretsRedact {
+		t.Errorf("unset: mode %v, err %v; want redact", cfg.secretsMode, err)
+	}
+	for _, value := range []string{"Redact", "on", "true", "drop"} {
+		vars := maps.Clone(base)
+		vars["SENTINEL_SECRETS_MODE"] = value
+		wantConfigErr(t, vars, "SENTINEL_SECRETS_MODE")
+	}
+}
+
 func TestParseFailMode(t *testing.T) {
 	for in, want := range map[string]bool{"": false, "open": false, " closed ": true} {
 		if got, err := parseFailMode(in); err != nil || got != want {

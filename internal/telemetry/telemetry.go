@@ -21,6 +21,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/resource"
 
 	"github.com/shahardalva/sentinel/internal/proxy"
+	"github.com/shahardalva/sentinel/internal/secrets"
 )
 
 const scope = "github.com/shahardalva/sentinel/internal/telemetry"
@@ -52,6 +53,8 @@ const (
 	keyPhase       = attribute.Key("phase")        // phases, on failures only
 	keyStage       = attribute.Key("stage")        // stages
 	keyOutcome     = attribute.Key("outcome")      // proxy.RateLimitOutcome values
+	keySecretType  = attribute.Key("type")         // secrets.Types()
+	keyAction      = attribute.Key("action")       // secretActions
 )
 
 const other = "other"
@@ -77,7 +80,7 @@ func statusClass(status int) int {
 
 // phases are the phase values; index 0 is a request that didn't fail,
 // which has no phase attribute.
-var phases = [...]string{"", proxy.PhaseRateLimit, proxy.PhaseReadBody, proxy.PhaseAdmit, proxy.PhaseUpstream, proxy.PhaseStream, other}
+var phases = [...]string{"", proxy.PhaseRateLimit, proxy.PhaseReadBody, proxy.PhaseScan, proxy.PhaseAdmit, proxy.PhaseUpstream, proxy.PhaseStream, other}
 
 func phaseIndex(info proxy.RequestInfo) int {
 	if !info.Failed {
@@ -101,7 +104,12 @@ var stages = [...]struct {
 	{proxy.StageReadBody, "read_body"},
 	{proxy.StageUpstreamTTFB, "upstream_ttfb"},
 	{proxy.StageStream, "stream"},
+	{proxy.StageScan, "scan"},
 }
+
+// secretActions are the action values: what the gateway did with the
+// credentials a request held. Off never finds any.
+var secretActions = [...]proxy.SecretsMode{proxy.SecretsRedact, proxy.SecretsBlock}
 
 // Upstream is an upstream the gateway serves. Protocol is its Provider's
 // Name(), as proxy.RequestInfo carries it.
@@ -139,6 +147,7 @@ type Metrics struct {
 	decisions       metric.Int64Counter
 	authRejections  metric.Int64Counter
 	keyRefreshErrs  metric.Int64Counter
+	secretsFound    metric.Int64Counter
 
 	// keySetSize is the last size reported plus one; zero until a key
 	// source reports, so the gauge has no point before then.
@@ -157,6 +166,9 @@ type Metrics struct {
 	other    *routeAttrs
 	stages   [len(stages)][]metric.RecordOption
 	outcomes [len(outcomeNames)][]metric.AddOption
+	// secrets[type][action]; a type secrets.Types() doesn't list, or an
+	// action not in secretActions, is recorded as other.
+	secrets map[string]*[len(secretActions) + 1][]metric.AddOption
 }
 
 var _ proxy.Recorder = (*Metrics)(nil)
@@ -240,6 +252,9 @@ func newMetrics(cfg Config, reader sdkmetric.Reader) (*Metrics, error) {
 	m.authRejections, err = meter.Int64Counter("sentinel.auth.rejections", metric.WithUnit("{request}"),
 		metric.WithDescription("Requests rejected for a missing or unknown client key."))
 	check(err)
+	m.secretsFound, err = meter.Int64Counter("sentinel.secrets.detected", metric.WithUnit("{secret}"),
+		metric.WithDescription("Credentials found in request bodies, by type and what was done with them."))
+	check(err)
 	m.keyRefreshErrs, err = meter.Int64Counter("sentinel.auth.key_refresh.errors", metric.WithUnit("{refresh}"),
 		metric.WithDescription("Failed refreshes of the client key set; each kept the last good set."))
 	check(err)
@@ -315,6 +330,18 @@ func newMetrics(cfg Config, reader sdkmetric.Reader) (*Metrics, error) {
 	for i, o := range outcomeNames {
 		m.outcomes[i] = addOpts(attribute.NewSet(keyOutcome.String(o)))
 	}
+	m.secrets = make(map[string]*[len(secretActions) + 1][]metric.AddOption)
+	for _, typ := range append(secrets.Types(), other) {
+		var opts [len(secretActions) + 1][]metric.AddOption
+		for i := range opts {
+			action := other
+			if i < len(secretActions) {
+				action = secretActions[i].String()
+			}
+			opts[i] = addOpts(attribute.NewSet(keySecretType.String(typ), keyAction.String(action)))
+		}
+		m.secrets[typ] = &opts
+	}
 	return m, nil
 }
 
@@ -366,7 +393,7 @@ func (m *Metrics) RecordRequest(ctx context.Context, info proxy.RequestInfo) {
 	class := statusClass(info.Status)
 	m.requests.Add(ctx, 1, ra.requests[class][phaseIndex(info)]...)
 	m.requestDuration.Record(ctx, info.Total.Seconds(), ra.duration[class]...)
-	durations := [len(stages)]time.Duration{info.RateLimitDuration, info.ReadBody, info.UpstreamTTFB, info.Stream}
+	durations := [len(stages)]time.Duration{info.RateLimitDuration, info.ReadBody, info.UpstreamTTFB, info.Stream, info.Scan}
 	for i, s := range stages {
 		if info.Ran.Has(s.bit) {
 			m.stageDuration.Record(ctx, durations[i].Seconds(), m.stages[i]...)
@@ -382,6 +409,21 @@ func (m *Metrics) RecordRequest(ctx context.Context, info proxy.RequestInfo) {
 		outcome = len(m.outcomes) - 1
 	}
 	m.decisions.Add(ctx, 1, m.outcomes[outcome]...)
+	if len(info.Secrets) > 0 {
+		action := len(secretActions)
+		for i, a := range secretActions {
+			if a == info.SecretsAction {
+				action = i
+			}
+		}
+		for _, f := range info.Secrets {
+			opts, ok := m.secrets[f.Type]
+			if !ok {
+				opts = m.secrets[other]
+			}
+			m.secretsFound.Add(ctx, 1, opts[action]...)
+		}
+	}
 }
 
 // RecordAuthRejection implements proxy.Recorder.

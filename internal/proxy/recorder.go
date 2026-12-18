@@ -4,6 +4,8 @@ import (
 	"context"
 	"sync/atomic"
 	"time"
+
+	"github.com/shahardalva/sentinel/internal/secrets"
 )
 
 // Recorder receives a summary of every request, for metrics. The core
@@ -58,13 +60,22 @@ type RequestInfo struct {
 	ReadBody          time.Duration
 	UpstreamTTFB      time.Duration
 	Stream            time.Duration
+	Scan              time.Duration
 	Total             time.Duration
+
+	// Secrets is what the body scan found, nil if none or not scanned;
+	// SecretsAction is what was done with them. Types come from
+	// secrets.Types(); offsets locate them in the body and say nothing of
+	// their values.
+	Secrets       []secrets.Finding
+	SecretsAction SecretsMode
 }
 
 // Request phases, as logged. A failure's phase says where it happened.
 const (
 	PhaseRateLimit = "rate_limit"
 	PhaseReadBody  = "read_body"
+	PhaseScan      = "scan"  // the body held credentials, in block mode
 	PhaseAdmit     = "admit" // waiting for a concurrency slot
 	PhaseUpstream  = "upstream"
 	PhaseStream    = "stream"
@@ -78,6 +89,7 @@ const (
 	StageReadBody                        // reading the client's body
 	StageUpstreamTTFB                    // Forward, until the response headers
 	StageStream                          // relaying the response body
+	StageScan                            // scanning the body for credentials
 )
 
 // Has reports whether every stage in t is in s.

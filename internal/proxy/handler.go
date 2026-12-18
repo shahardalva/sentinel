@@ -14,10 +14,13 @@ import (
 	"net/http"
 	"os"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"github.com/shahardalva/sentinel/internal/secrets"
 )
 
 // Provider forwards a request to an upstream LLM API. Implementations own
@@ -143,7 +146,31 @@ var (
 	errContentEncoding = errors.New("unsupported content-encoding")
 	errRateLimited     = errors.New("client over its rate limit")
 	errBadResponse     = errors.New("provider broke its contract")
+	errSecretsBlocked  = errors.New("request body holds credentials")
 )
+
+// SecretsMode is what a Handler does with credentials found in a request
+// body. The zero value, SecretsRedact, is the default.
+type SecretsMode uint8
+
+const (
+	// SecretsRedact replaces each credential with [REDACTED:<type>] and
+	// forwards the request.
+	SecretsRedact SecretsMode = iota
+	// SecretsOff forwards bodies as they are, unscanned.
+	SecretsOff
+	// SecretsBlock answers 400 and forwards nothing.
+	SecretsBlock
+)
+
+var secretsModes = [...]string{SecretsRedact: "redact", SecretsOff: "off", SecretsBlock: "block"}
+
+func (m SecretsMode) String() string {
+	if int(m) < len(secretsModes) {
+		return secretsModes[m]
+	}
+	return "unknown"
+}
 
 // limiterWarnInterval spaces out the warnings logged while the rate limiter
 // is unavailable in fail-open mode, so an outage doesn't flood the log.
@@ -189,6 +216,10 @@ type Options struct {
 	// Recorder, if set, gets a RequestInfo for every request. Nil records
 	// nothing and costs nothing.
 	Recorder Recorder
+	// Secrets is what to do with credentials in a request body
+	// (internal/secrets), checked once the body is in, before a slot is
+	// taken. The zero value redacts them.
+	Secrets SecretsMode
 }
 
 // Handler proxies a request to a Provider and returns its response as-is.
@@ -204,6 +235,7 @@ type Handler struct {
 	limiter       RateLimiter
 	failClosed    bool
 	recorder      Recorder
+	secrets       SecretsMode
 	limiterWarn   logThrottle // fail-open warnings
 }
 
@@ -244,6 +276,7 @@ func NewHandler(p Provider, logger *slog.Logger, opts Options) *Handler {
 		limiter:       opts.RateLimiter,
 		failClosed:    opts.RateLimitFailClosed,
 		recorder:      opts.Recorder,
+		secrets:       opts.Secrets,
 	}
 }
 
@@ -259,6 +292,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		limitDur                    time.Duration
 		limit                       *RateLimit // nil unless the limiter decided
 		readDur, ttfbDur, streamDur time.Duration
+		scanDur                     time.Duration
+		found                       []secrets.Finding
 		failure                     error
 		outcome                     RateLimitOutcome // for the Recorder
 		ran                         Stages           // for the Recorder
@@ -294,6 +329,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			attrs = append(attrs, slog.Int64("rate_limit_remaining", limit.Remaining))
 		}
 		attrs = append(attrs, slog.Int64("read_body_ms", readDur.Milliseconds()))
+		if ran.Has(StageScan) {
+			attrs = append(attrs, slog.Int64("scan_us", scanDur.Microseconds()))
+		}
+		if len(found) > 0 {
+			attrs = append(attrs,
+				slog.Int("secrets", len(found)),
+				slog.String("secret_types", secretTypes(found)),
+				slog.String("secrets_action", h.secrets.String()))
+		}
 		if phase == PhaseUpstream || phase == PhaseStream {
 			attrs = append(attrs, slog.Int64("upstream_ttfb_ms", ttfbDur.Milliseconds()))
 		}
@@ -324,7 +368,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				ReadBody:          readDur,
 				UpstreamTTFB:      ttfbDur,
 				Stream:            streamDur,
+				Scan:              scanDur,
 				Total:             total,
+				Secrets:           found,
+			}
+			if len(found) > 0 {
+				info.SecretsAction = h.secrets
 			}
 			if info.Failed {
 				info.Phase = phase
@@ -421,6 +470,25 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	model = truncate(extractModel(body), maxLoggedModel)
 
+	// Before a slot is taken: a blocked request costs no upstream capacity.
+	if h.secrets != SecretsOff {
+		ran |= StageScan
+		scanStart := time.Now()
+		found = secrets.Scan(body)
+		scanDur = time.Since(scanStart)
+		if len(found) > 0 {
+			if h.secrets == SecretsBlock {
+				phase = PhaseScan
+				failure = errSecretsBlocked
+				status = http.StatusBadRequest
+				writeError(w, h.provider, status, ErrInvalidRequest,
+					"request contains credentials: "+secretTypes(found)+"; remove them and retry")
+				return
+			}
+			body = secrets.Redact(body, found)
+		}
+	}
+
 	// The slot is taken only once the body is in, so a slow upload can't hold
 	// one. Shed load rather than queue: a queued request still holds its
 	// connection, and waiting only moves the memory pressure elsewhere.
@@ -505,6 +573,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	streamDur = time.Since(streamStart)
+}
+
+// secretTypes lists the types in fs once each, sorted, joined by ", ":
+// values from a closed set, safe to log and to send back.
+func secretTypes(fs []secrets.Finding) string {
+	types := make([]string, 0, len(fs))
+	for _, f := range fs {
+		types = append(types, f.Type)
+	}
+	slices.Sort(types)
+	return strings.Join(slices.Compact(types), ", ")
 }
 
 // checkResponse reports whether a Provider kept its contract for a nil

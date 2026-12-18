@@ -55,9 +55,9 @@ func TestHandler_ProviderPanic(t *testing.T) {
 		wantStages proxy.Stages
 	}{
 		// Nothing was sent, so the gateway's failure is a 500.
-		{"in Forward", panicProvider{}, 500, proxy.PhaseUpstream, proxy.StageReadBody | proxy.StageUpstreamTTFB},
+		{"in Forward", panicProvider{}, 500, proxy.PhaseUpstream, proxy.StageReadBody | proxy.StageScan | proxy.StageUpstreamTTFB},
 		// The 200 is already on the wire; like any broken stream it keeps it.
-		{"in the stream", panicProvider{inStream: true}, 200, proxy.PhaseStream, proxy.StageReadBody | proxy.StageUpstreamTTFB | proxy.StageStream},
+		{"in the stream", panicProvider{inStream: true}, 200, proxy.PhaseStream, proxy.StageReadBody | proxy.StageScan | proxy.StageUpstreamTTFB | proxy.StageStream},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
