@@ -245,6 +245,7 @@ type config struct {
 	redis          *redis.Client
 	rateRPM        int
 	rateFailClosed bool
+	secretsMode    proxy.SecretsMode
 }
 
 // loadConfig reads and validates the gateway's environment variables via
@@ -326,6 +327,10 @@ func loadConfig(getenv func(string) string, environ func() []string) (config, er
 	if err != nil {
 		return config{}, fmt.Errorf("SENTINEL_RATE_LIMIT_FAIL_MODE: %w", err)
 	}
+	secretsMode, err := parseSecretsMode(getenv("SENTINEL_SECRETS_MODE"))
+	if err != nil {
+		return config{}, fmt.Errorf("SENTINEL_SECRETS_MODE: %w", err)
+	}
 	var rdb *redis.Client
 	if u := getenv("SENTINEL_REDIS_URL"); u != "" {
 		// The URL may hold a password, so errors don't repeat it.
@@ -354,6 +359,7 @@ func loadConfig(getenv func(string) string, environ func() []string) (config, er
 		redis:          rdb,
 		rateRPM:        rateRPM,
 		rateFailClosed: failClosed,
+		secretsMode:    secretsMode,
 	}, nil
 }
 
@@ -375,7 +381,8 @@ func serve(ctx context.Context, logger *slog.Logger, cfg config) error {
 	}
 
 	// Created here rather than in newMux, so the metrics can watch it.
-	opts := proxy.Options{Admission: proxy.NewAdmission(cfg.maxConcurrent)}
+	opts := proxy.Options{Admission: proxy.NewAdmission(cfg.maxConcurrent), Secrets: cfg.secretsMode}
+	logger.Info("request body credential scan", "mode", cfg.secretsMode.String())
 	var breakerOpen func() bool
 	if cfg.redis == nil {
 		logger.Info("rate limiting disabled: SENTINEL_REDIS_URL is not set")
@@ -1231,6 +1238,19 @@ func parseFailMode(s string) (closed bool, err error) {
 		return true, nil
 	}
 	return false, fmt.Errorf("%q is neither \"open\" nor \"closed\"", s)
+}
+
+// parseSecretsMode reads SENTINEL_SECRETS_MODE; unset or empty is redact.
+func parseSecretsMode(s string) (proxy.SecretsMode, error) {
+	switch strings.TrimSpace(s) {
+	case "", "redact":
+		return proxy.SecretsRedact, nil
+	case "off":
+		return proxy.SecretsOff, nil
+	case "block":
+		return proxy.SecretsBlock, nil
+	}
+	return 0, fmt.Errorf("%q is not \"off\", \"redact\" or \"block\"", s)
 }
 
 // redisWarmUpTimeout bounds the startup warm-up of the Redis pool: two of

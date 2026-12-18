@@ -53,7 +53,8 @@ services:
       # through env_file.
       SENTINEL_UPSTREAMS: ${SENTINEL_UPSTREAMS:-anthropic}
       # Per-key rate limiting. SENTINEL_RATE_LIMIT_RPM and
-      # SENTINEL_RATE_LIMIT_FAIL_MODE can be set in .env.
+      # SENTINEL_RATE_LIMIT_FAIL_MODE can be set in .env, and so can
+      # SENTINEL_SECRETS_MODE.
       SENTINEL_REDIS_URL: redis://redis:6379/0
       # Metrics on all interfaces inside the container, for Prometheus on
       # the compose network. Not published on the host.

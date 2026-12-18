@@ -345,6 +345,23 @@ func matchPrivateKey(b []byte, s int, st *scanState) result {
 	return result{end: e, seen: h}
 }
 
+// NumTypes is the number of types: len(Types()).
+const NumTypes = len(recognizers)
+
+// Count returns how many of fs have each type, indexed as Types().
+// A finding of a type Types() doesn't list is not counted.
+func Count(fs []Finding) (c [NumTypes]int) {
+	for _, f := range fs {
+		for i := range recognizers {
+			if recognizers[i].typ == f.Type {
+				c[i]++
+				break
+			}
+		}
+	}
+	return c
+}
+
 // Types returns every type a Finding can have, sorted: a closed set,
 // safe for metric labels.
 func Types() []string {
@@ -359,21 +376,32 @@ func Types() []string {
 // Overlapping matches are merged into one finding with the first one's
 // type, so no byte of either is left out.
 func Scan(b []byte) []Finding {
-	fs, _ := scan(b)
+	fs, _, _ := scan(b, 0)
 	return fs
+}
+
+// ScanN is Scan that stops once it has found more than max matches,
+// before merging overlaps, and reports whether it did. Its work and memory
+// are then bounded by max, not by the body: for a caller that refuses a
+// body holding that many. The findings it returns then are not all of them.
+func ScanN(b []byte, max int) (fs []Finding, over bool) {
+	fs, _, over = scan(b, max)
+	return fs, over
 }
 
 // scanner is one Scan's state.
 type scanner struct {
 	b     []byte
+	limit int  // stop once more than this many are found; 0: no limit
+	over  bool // stopped at limit
 	st    scanState
 	until [len(recognizers)]int // per recognizer: skip candidates before it
 	found []Finding
 }
 
-// scan is Scan, also returning the bytes it read.
-func scan(b []byte) ([]Finding, int) {
-	sc := scanner{b: b}
+// scan is ScanN, also returning the bytes it read.
+func scan(b []byte, limit int) ([]Finding, int, bool) {
+	sc := scanner{b: b, limit: limit}
 	for k, sep := range seps {
 		sc.until = [len(recognizers)]int{}
 		for i := 0; ; {
@@ -388,6 +416,9 @@ func scan(b []byte) ([]Finding, int) {
 			if at > 0 && !before[k][b[at-1]] {
 				entries = entries[atStart[k]:]
 			}
+			if sc.over {
+				break
+			}
 			for _, e := range entries {
 				sc.st.work++
 				if s := at - e.off; s >= 0 && b[s] == e.prefix[0] && hasPrefixAt(b, s, e.prefix) {
@@ -401,7 +432,7 @@ func scan(b []byte) ([]Finding, int) {
 	// starts over: a later pass may find earlier candidates.
 	for _, e := range plain {
 		sc.until[e.rec] = 0
-		for i := 0; ; {
+		for i := 0; !sc.over; {
 			j := bytes.Index(b[i:], []byte(e.prefix))
 			if j < 0 {
 				sc.st.work += len(b) - i
@@ -414,7 +445,7 @@ func scan(b []byte) ([]Finding, int) {
 	}
 	found := sc.found
 	if len(found) == 0 {
-		return nil, sc.st.work
+		return nil, sc.st.work, false
 	}
 	slices.SortFunc(found, func(x, y Finding) int {
 		if x.Start != y.Start {
@@ -430,7 +461,7 @@ func scan(b []byte) ([]Finding, int) {
 			out = append(out, f)
 		}
 	}
-	return out, sc.st.work
+	return out, sc.st.work, sc.over
 }
 
 func hasPrefixAt(b []byte, s int, p string) bool {
@@ -452,6 +483,7 @@ func (sc *scanner) candidate(ri, s int) {
 	if res.end > s {
 		sc.found = append(sc.found, Finding{Type: r.typ, Start: s, End: res.end})
 		sc.until[ri] = res.end
+		sc.over = sc.limit > 0 && len(sc.found) > sc.limit
 	} else {
 		sc.until[ri] = max(sc.until[ri], res.skip, s+1)
 	}

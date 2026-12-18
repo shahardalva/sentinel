@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -118,7 +119,7 @@ func okUpstream(t *testing.T) *httptest.Server {
 
 var allowAll = wireLimiter{lim: proxy.RateLimit{Allowed: true, Remaining: 9}}
 
-const allStages = proxy.StageRateLimit | proxy.StageReadBody | proxy.StageUpstreamTTFB | proxy.StageStream
+const allStages = proxy.StageRateLimit | proxy.StageReadBody | proxy.StageUpstreamTTFB | proxy.StageStream | proxy.StageScan
 
 func TestRecorder_EachPathRecordsOnce(t *testing.T) {
 	tests := []struct {
@@ -352,8 +353,8 @@ func TestRecorder_EachPathRecordsOnce(t *testing.T) {
 
 			got := rec.only(t)
 			durations := got
-			got.RateLimitDuration, got.ReadBody, got.UpstreamTTFB, got.Stream, got.Total = 0, 0, 0, 0, 0
-			if got != want {
+			got.RateLimitDuration, got.ReadBody, got.UpstreamTTFB, got.Stream, got.Scan, got.Total = 0, 0, 0, 0, 0, 0
+			if !reflect.DeepEqual(got, want) {
 				t.Errorf("RequestInfo = %+v\nwant           %+v", got, want)
 			}
 			checkDurations(t, durations)

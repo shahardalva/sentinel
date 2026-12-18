@@ -10,6 +10,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 
 	"github.com/shahardalva/sentinel/internal/proxy"
+	"github.com/shahardalva/sentinel/internal/secrets"
 )
 
 // fakeAdmission is an Admission with fixed numbers.
@@ -226,6 +227,43 @@ func TestRecordRequest(t *testing.T) {
 		if u := got.units[name]; u != "s" {
 			t.Errorf("%s unit = %q, want s", name, u)
 		}
+	}
+}
+
+func TestRecordRequest_Secrets(t *testing.T) {
+	m, reader := newTestMetrics(t, Config{})
+	ctx := context.Background()
+	// Credentials redacted, then a request blocked for them.
+	m.RecordRequest(ctx, proxy.RequestInfo{
+		Upstream: "anthropic", Protocol: "anthropic", Status: 200,
+		Ran: proxy.StageReadBody | proxy.StageScan | proxy.StageUpstreamTTFB | proxy.StageStream, Scan: 50 * time.Microsecond,
+		Secrets:       [secrets.NumTypes]int{1: 2, 2: 1}, // aws_access_key_id, github_token
+		SecretsAction: proxy.SecretsActionRedact,
+	})
+	m.RecordRequest(ctx, proxy.RequestInfo{
+		Upstream: "openai", Protocol: "openai", Status: 400, Failed: true, Phase: proxy.PhaseScan,
+		Ran: proxy.StageReadBody | proxy.StageScan, Scan: 30 * time.Microsecond,
+		Secrets:       [secrets.NumTypes]int{1: 1},
+		SecretsAction: proxy.SecretsActionBlock,
+	})
+	// An action this package doesn't know, and counts with no action.
+	m.RecordRequest(ctx, proxy.RequestInfo{Status: 200, Secrets: [secrets.NumTypes]int{7: 1}, SecretsAction: 9})
+	m.RecordRequest(ctx, proxy.RequestInfo{Status: 200, Secrets: [secrets.NumTypes]int{7: 5}})
+	got := collect(t, reader)
+	wantSecrets := map[string]int64{
+		"action=redact,type=aws_access_key_id": 2,
+		"action=redact,type=github_token":      1,
+		"action=block,type=aws_access_key_id":  1,
+		"action=other,type=stripe_secret_key":  1,
+	}
+	if g := got.sums(t, "sentinel.secrets.detected"); !equal(g, wantSecrets) {
+		t.Errorf("secrets.detected = %v, want %v", g, wantSecrets)
+	}
+	if g := got.sums(t, "sentinel.requests"); g["phase=scan,protocol=openai,status_class=4xx,upstream=openai"] != 1 {
+		t.Errorf("no phase=scan request: %v", g)
+	}
+	if dp := got.hists(t, "sentinel.stage.duration")["stage=scan"]; dp.Count != 2 || !near(dp.Sum, 0.00008) {
+		t.Errorf("stage.duration{scan}: count %d, sum %v; want 2, 0.00008", dp.Count, dp.Sum)
 	}
 }
 

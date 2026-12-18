@@ -359,7 +359,7 @@ func TestScan_LinearWork(t *testing.T) {
 		if l, ok := tight[unit]; ok {
 			limit = l
 		}
-		if _, work := scan(b); work > limit*len(b) {
+		if _, work, _ := scan(b, 0); work > limit*len(b) {
 			t.Errorf("%q repeated: read %d bytes for %d, over %dx", unit, work, len(b), limit)
 		}
 	}
@@ -480,4 +480,28 @@ func TestScan_Concurrent(t *testing.T) {
 		})
 	}
 	wg.Wait()
+}
+
+// ScanN stops past its limit, so a body of many keys costs memory for the
+// limit, not for the body.
+func TestScanN(t *testing.T) {
+	b := []byte(strings.Repeat(awsKey+" "+githubPAT+" ", 5000))
+	for _, tt := range []struct {
+		max      int
+		wantOver bool
+		maxLen   int
+	}{
+		{0, false, 10000},
+		{10000, false, 10000},
+		{9999, true, 10000},
+		{1000, true, 1001},
+	} {
+		fs, over := ScanN(b, tt.max)
+		if over != tt.wantOver || len(fs) > tt.maxLen || len(fs) == 0 {
+			t.Errorf("ScanN(max %d) = %d findings, over %v; want over %v, at most %d", tt.max, len(fs), over, tt.wantOver, tt.maxLen)
+		}
+	}
+	if fs, over := ScanN(b, 0); over || len(fs) != 10000 {
+		t.Errorf("ScanN(0): %d findings, over %v; want all 10000", len(fs), over)
+	}
 }

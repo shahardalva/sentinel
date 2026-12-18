@@ -75,7 +75,22 @@ tool policies, and writes an audit log.
   store error ERROR and 500. The plaintext key is only in the create-key 201; every response
   is no-store. One INFO "admin" line per change (action, ids, prefix,
   actor "admin-token"), never the key or token.
-- Secrets: internal/secrets, stdlib only, not wired into the proxy yet.
+- Secrets: internal/secrets, stdlib only. The Handler scans each body
+  once it holds a slot (inside the concurrency cap; StageScan, phase
+  "scan"), per proxy.Options.Secrets (SecretsMode; zero value
+  SecretsRedact): redact forwards secrets.Redact's body (413 if that
+  grows it past MaxBodyBytes), block answers 400 invalid_request naming
+  the types (never values) and forwards nothing, off skips the scan.
+  Scanning uses secrets.ScanN(body, maxSecretFindings): past 1000 it stops
+  and the body is blocked in redact mode too (errTooManySecrets; logs
+  secrets=1001). The logged model is logModel: extractModel's decoded
+  value, scanned and redacted on its own, in every mode (\uXXXX-escaped
+  keys included), set once after the body is read. Log: scan_us,
+  and secrets, secret_types, secrets_action when found. RequestInfo
+  carries Scan, Secrets (counts per type, indexed as secrets.Types(),
+  [secrets.NumTypes]int) and SecretsAction (none, redact, block);
+  telemetry adds sentinel.secrets.detected{type,action} once per type.
+  Request bodies only; responses are not scanned (#79).
   Scan finds 8 credential types (Types(), a closed set for labels) in raw
   body bytes; Redact replaces each with [REDACTED:<type>]. A valid JSON
   body stays valid: token classes hold no quote or backslash, a private
@@ -160,6 +175,9 @@ tool policies, and writes an audit log.
   -f docker-compose.yml -f docker-compose.mock.yml --profile mock (mock).
 
 ## Configuration (environment variables)
+- SENTINEL_SECRETS_MODE (optional): redact (default), block or off, for
+  credentials in request bodies. Anything else stops startup. One INFO
+  line at startup logs the mode.
 - SENTINEL_UPSTREAMS (optional): comma-separated upstreams to serve: the
   built-ins anthropic (POST /v1/messages) and openai
   (POST /v1/chat/completions), and named upstreams; default anthropic.
