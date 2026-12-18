@@ -142,16 +142,23 @@ func TestSecrets_Block(t *testing.T) {
 // either mode.
 func TestSecrets_KeyAsModel(t *testing.T) {
 	openaiKey := "sk-proj" + "-" + strings.Repeat("aB3dE5fG7h", 5)
-	b := `{"model":"` + openaiKey + `","max_tokens":16,"messages":[]}`
-	for _, mode := range []proxy.SecretsMode{proxy.SecretsRedact, proxy.SecretsBlock} {
-		up := &capturingUpstream{}
-		h, logs := newGateway(t, up.serve(t).URL, proxy.Options{Secrets: mode})
-		post(h, b)
-		if strings.Contains(logs.String(), openaiKey) || slices.ContainsFunc(up.got(), func(s string) bool { return strings.Contains(s, openaiKey) }) {
-			t.Errorf("%v: the key leaked: log %s", mode, logs)
-		}
-		if m := logLine(t, logs)["model"]; m != "[REDACTED:openai_api_key]" {
-			t.Errorf("%v: logged model %v, want the redacted value", mode, m)
+	plain := `{"model":"` + openaiKey + `","max_tokens":16,"messages":[]}`
+	// Escaped, the body scan can't see it; the decoded model is scanned too.
+	escaped := `{"model":"\u0073` + openaiKey[1:] + `","max_tokens":16,"messages":[]}`
+	for _, mode := range []proxy.SecretsMode{proxy.SecretsRedact, proxy.SecretsBlock, proxy.SecretsOff} {
+		for _, b := range []string{plain, escaped} {
+			up := &capturingUpstream{}
+			h, logs := newGateway(t, up.serve(t).URL, proxy.Options{Secrets: mode})
+			post(h, b)
+			if strings.Contains(logs.String(), openaiKey[1:]) {
+				t.Errorf("%v, %s: the key reached the log: %s", mode, b, logs)
+			}
+			if b == plain && mode != proxy.SecretsOff && slices.ContainsFunc(up.got(), func(s string) bool { return strings.Contains(s, openaiKey) }) {
+				t.Errorf("%v: the key reached the upstream", mode)
+			}
+			if m := logLine(t, logs)["model"]; m != "[REDACTED:openai_api_key]" {
+				t.Errorf("%v, %s: logged model %v, want the redacted value", mode, b, m)
+			}
 		}
 	}
 }
@@ -230,17 +237,27 @@ func TestSecrets_OpenAIRoute(t *testing.T) {
 	}
 }
 
-// Past maxSecretFindings a body is blocked even in redact mode.
+// Past maxSecretFindings a body is blocked even in redact mode, and the
+// scan stops there: secrets logs 1001 however many the body holds.
 func TestSecrets_TooManyAreBlocked(t *testing.T) {
-	for n, wantStatus := range map[int]int{1000: http.StatusOK, 1001: http.StatusBadRequest} {
+	for n, want := range map[int]struct {
+		status int
+		logged float64
+		err    string
+	}{
+		1000:  {http.StatusOK, 1000, ""},
+		1001:  {http.StatusBadRequest, 1001, "more than 1000"},
+		20000: {http.StatusBadRequest, 1001, "more than 1000"},
+	} {
 		up := &capturingUpstream{}
-		h, logs := newGateway(t, up.serve(t).URL, proxy.Options{})
+		h, logs := newGateway(t, up.serve(t).URL, proxy.Options{MaxBodyBytes: 1 << 20})
 		resp := post(h, bodyWith(strings.Repeat(awsKey+" ", n)))
-		if resp.Code != wantStatus {
-			t.Errorf("%d keys: status %d, want %d", n, resp.Code, wantStatus)
+		line := logLine(t, logs)
+		if resp.Code != want.status || line["secrets"] != want.logged {
+			t.Errorf("%d keys: status %d, logged %v; want %d, %v", n, resp.Code, line["secrets"], want.status, want.logged)
 		}
-		if line := logLine(t, logs); line["secrets"] != float64(n) {
-			t.Errorf("%d keys: logged %v", n, line["secrets"])
+		if e, _ := line["error"].(string); !strings.Contains(e, want.err) || (want.err == "") != (e == "") {
+			t.Errorf("%d keys: error %q, want one holding %q", n, e, want.err)
 		}
 	}
 }

@@ -75,7 +75,7 @@ type SecretsAction uint8
 
 const (
 	SecretsActionNone   SecretsAction = iota // none found, or not scanned
-	SecretsActionRedact                      // forwarded with them redacted
+	SecretsActionRedact                      // redacted; forwarded unless that made the body too large
 	SecretsActionBlock                       // answered 400, nothing forwarded
 )
 

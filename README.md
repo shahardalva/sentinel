@@ -64,7 +64,7 @@ Sentinel addresses these at the network layer, so applications don't need to cha
 - On the OpenAI route no client header is forwarded at all. `OpenAI-Organization` and `OpenAI-Project` choose who is billed, so a client never gets to set them; `OpenAI-Beta` and the SDKs' `X-Stainless-*` headers are dropped too.
 - Upstream response headers pass through an allowlist. Organization and project IDs, cookies and CDN headers are dropped. Hop-by-hop headers are stripped again in the core, whatever a provider passes on.
 - Upstream error bodies pass through with account identifiers and keys redacted (API keys, OpenAI organization and project IDs, Anthropic workspace and API key IDs, and any UUID); one the provider can't parse, or that doesn't arrive within 10 seconds, is replaced or answered with `502`. See [Error responses](#error-responses).
-- Credentials in request bodies are redacted before they leave the network: AWS access key IDs, GitHub, Anthropic, OpenAI, Slack and Stripe keys, PEM and PGP private keys, and Sentinel's own client keys. Each becomes `[REDACTED:<type>]` and the JSON stays valid. `SENTINEL_SECRETS_MODE=block` rejects such a request with `400` instead, and `off` turns the scan off. The scan reads the raw body without regular expressions: about 6 GB/s on a clean body of 32 KB or more, and no slower than about 45 MB/s on a body built to slow it down. It runs inside the concurrency cap, and a body with more than 1000 credentials is blocked in any mode. See [What redaction changes](#what-redaction-changes).
+- Credentials in request bodies are redacted before they leave the network: AWS access key IDs, GitHub, Anthropic, OpenAI, Slack and Stripe keys, PEM and PGP private keys, and Sentinel's own client keys. Each becomes `[REDACTED:<type>]` and the JSON stays valid. `SENTINEL_SECRETS_MODE=block` rejects such a request with `400` instead, and `off` turns the scan off. The scan reads the raw body without regular expressions: about 6 GB/s on a clean body of 32 KB or more, and no slower than about 45 MB/s on a body built to slow it down. It runs inside the concurrency cap, and a body with more than 1000 credentials is blocked in redact mode too; the scan stops there, so its memory is bounded. See [What redaction changes](#what-redaction-changes).
 - Per-key rate limiting in Redis: a token bucket per client key, answered with `429` and `Retry-After` before the body is read. Redis stores only a SHA-256 digest of each key.
 - Early rejections (400 for an unclean path, 401, 413, 415, 429, 503, 404/405) close the connection with a bounded read deadline, so a client can't hold a connection open by stalling mid-body.
 - `anthropic-version` must be a real `YYYY-MM-DD` date. `anthropic-beta` values with control characters are rejected.
@@ -395,7 +395,7 @@ Each request moves through seven stages. Every stage can end the request, and ea
 2. **Rate limit.** Take a token from the key's bucket in Redis, or answer `429`. Runs before the body is read, so a rejected request costs one Redis call and no upload.
 3. **Intake.** Reject compressed bodies and oversized declared lengths, then read the body under a deadline.
 4. **Admission.** Take a concurrency slot, or shed load with `503`.
-5. **Credential scan.** Find credentials in the body and redact them, or answer `400` in block mode. Runs inside the concurrency cap, so the cap bounds its CPU too. The logged `model` is read from the scanned body.
+5. **Credential scan.** Find credentials in the body and redact them, or answer `400` in block mode. Runs inside the concurrency cap, so the cap bounds its CPU too. The logged `model` is decoded, then scanned and redacted on its own, in every mode, so a key sent as the model never reaches the log, even one written with `\uXXXX` escapes.
 6. **Provider.** Validate provider headers, attach the gateway's credentials, forward, and filter the response headers.
 7. **Stream relay.** Copy the response to the client, flushing every chunk, with idle and write deadlines.
 
@@ -419,7 +419,7 @@ On `/v1/chat/completions` it is the OpenAI API's shape:
 | --- | --- | --- | --- |
 | 400 | `invalid_request_error` | `invalid_request_error` / `null` | Body can't be read, or a provider header is invalid |
 | 400 | plain text | plain text | The path isn't already clean: a double slash, a `.` or `..` segment, or a trailing slash (`//v1/messages`, `/xai/./v1/chat/completions`). Answered before routing, with `Connection: close`, never with a redirect to the cleaned path |
-| 400 | `invalid_request_error` | `invalid_request_error` / `null` | The body holds credentials and `SENTINEL_SECRETS_MODE=block`, or more than 1000 of them in any mode. The message names their types, never their values |
+| 400 | `invalid_request_error` | `invalid_request_error` / `null` | The body holds credentials and `SENTINEL_SECRETS_MODE=block`, or more than 1000 of them in redact mode. The message names their types, never their values |
 | 401 | `authentication_error` | `invalid_request_error` / `invalid_api_key` | Missing or unknown gateway key |
 | 408 | `timeout_error` | `timeout_error` / `null` | Request body not received in time |
 | 413 | `request_too_large` | `invalid_request_error` / `request_too_large` | Body larger than the limit, declared or actual |

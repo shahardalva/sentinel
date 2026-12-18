@@ -81,8 +81,11 @@ tool policies, and writes an audit log.
   SecretsRedact): redact forwards secrets.Redact's body (413 if that
   grows it past MaxBodyBytes), block answers 400 invalid_request naming
   the types (never values) and forwards nothing, off skips the scan.
-  Over maxSecretFindings (1000) a body is blocked in any mode. The logged
-  model is extracted from the scanned (redacted) body only. Log: scan_us,
+  Scanning uses secrets.ScanN(body, maxSecretFindings): past 1000 it stops
+  and the body is blocked in redact mode too (errTooManySecrets; logs
+  secrets=1001). The logged model is logModel: extractModel's decoded
+  value, scanned and redacted on its own, in every mode (\uXXXX-escaped
+  keys included), set once after the body is read. Log: scan_us,
   and secrets, secret_types, secrets_action when found. RequestInfo
   carries Scan, Secrets (counts per type, indexed as secrets.Types(),
   [secrets.NumTypes]int) and SecretsAction (none, redact, block);

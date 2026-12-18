@@ -147,11 +147,13 @@ var (
 	errBadResponse     = errors.New("provider broke its contract")
 	errSecretsBlocked  = errors.New("request body holds credentials")
 	errRedactedTooBig  = errors.New("request body over the limit once redacted")
+	errTooManySecrets  = errors.New("request body holds more than 1000 credentials")
 )
 
 // maxSecretFindings caps the credentials one body may hold and still be
-// forwarded redacted: past it the request is blocked in any mode. No real
-// prompt carries this many, and each one costs memory and redaction.
+// forwarded redacted: past it the request is blocked, in redact mode too.
+// No real prompt carries this many; the scan stops there, so the memory
+// it takes is bounded by the cap, not by the body.
 const maxSecretFindings = 1000
 
 // SecretsMode is what a Handler does with credentials found in a request
@@ -474,6 +476,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rejectEarly(w, h.provider, status, ErrInvalidRequest, "could not read request body")
 		return
 	}
+	model = logModel(body)
+
 	// The slot is taken only once the body is in, so a slow upload can't hold
 	// one. Shed load rather than queue: a queued request still holds its
 	// connection, and waiting only moves the memory pressure elsewhere.
@@ -488,31 +492,30 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	defer h.admission.Release()
 
 	// Inside the concurrency cap: the scan's work, linear in the body but
-	// up to 32 MiB of it, is bounded by the slots. model is read only from
-	// the scanned body, so a key sent as the model never reaches the log.
+	// up to 32 MiB of it, is bounded by the slots.
 	if h.secrets != SecretsOff {
 		phase = PhaseScan
 		ran |= StageScan
 		scanStart := time.Now()
-		found := secrets.Scan(body)
+		found, over := secrets.ScanN(body, maxSecretFindings)
 		scanDur = time.Since(scanStart)
 		if nSecrets = len(found); nSecrets > 0 {
 			secretCounts = secrets.Count(found)
-			redacted := secrets.Redact(body, found)
-			if h.secrets == SecretsBlock || nSecrets > maxSecretFindings {
+			if h.secrets == SecretsBlock || over {
 				secretsAction = SecretsActionBlock
-				model = truncate(extractModel(redacted), maxLoggedModel)
 				failure = errSecretsBlocked
+				if over {
+					failure = errTooManySecrets
+				}
 				status = http.StatusBadRequest
 				writeError(w, h.provider, status, ErrInvalidRequest,
 					"request contains credentials: "+secretTypes(&secretCounts)+"; remove them and retry")
 				return
 			}
 			secretsAction = SecretsActionRedact
-			body = redacted
+			body = secrets.Redact(body, found)
 			// A placeholder can be longer than what it replaces.
 			if int64(len(body)) > h.maxBody {
-				model = truncate(extractModel(body), maxLoggedModel)
 				failure = errRedactedTooBig
 				status = http.StatusRequestEntityTooLarge
 				writeError(w, h.provider, status, ErrRequestTooLarge, "request body too large once its credentials are redacted")
@@ -520,7 +523,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	model = truncate(extractModel(body), maxLoggedModel)
 
 	// One context for the whole upstream exchange. Timers cancel it with a
 	// cause, so a timeout is distinguishable from the client going away.
@@ -775,6 +777,18 @@ func readBody(r io.Reader, contentLength int64) ([]byte, error) {
 }
 
 // extractModel returns the "model" field of a JSON body, or "" if absent.
+// logModel is the body's model field for the log: decoded, then scanned
+// and redacted, so a key sent as the model never reaches the log, even
+// one written with \uXXXX escapes, which the body scan doesn't decode.
+// Scanned before truncating, so a long key is still recognized.
+func logModel(body []byte) string {
+	m := []byte(extractModel(body))
+	if fs := secrets.Scan(m); fs != nil {
+		m = secrets.Redact(m, fs)
+	}
+	return truncate(string(m), maxLoggedModel)
+}
+
 func extractModel(body []byte) string {
 	var v struct {
 		Model string `json:"model"`
