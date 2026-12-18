@@ -35,7 +35,7 @@ func scrape(t *testing.T) string {
 		{Status: 503, Failed: true, Phase: proxy.PhaseRateLimit, RateLimit: proxy.RateLimitFailClosed, Ran: proxy.StageRateLimit},
 		{Status: 503, Failed: true, Phase: proxy.PhaseAdmit, RateLimit: proxy.RateLimitAllowed, Ran: proxy.StageRateLimit | proxy.StageReadBody},
 		{Status: 400, Failed: true, Phase: proxy.PhaseScan, RateLimit: proxy.RateLimitAllowed, Ran: proxy.StageRateLimit | proxy.StageReadBody | proxy.StageScan,
-			Secrets: []secrets.Finding{{Type: "aws_access_key_id"}}, SecretsAction: proxy.SecretsBlock},
+			Secrets: [secrets.NumTypes]int{1: 1}, SecretsAction: proxy.SecretsActionBlock},
 	} {
 		info.Upstream, info.Protocol = "anthropic", "anthropic"
 		m.RecordRequest(ctx, info)

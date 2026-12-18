@@ -54,7 +54,7 @@ const (
 	keyStage       = attribute.Key("stage")        // stages
 	keyOutcome     = attribute.Key("outcome")      // proxy.RateLimitOutcome values
 	keySecretType  = attribute.Key("type")         // secrets.Types()
-	keyAction      = attribute.Key("action")       // secretActions
+	keyAction      = attribute.Key("action")       // proxy.SecretsAction values but none
 )
 
 const other = "other"
@@ -107,9 +107,14 @@ var stages = [...]struct {
 	{proxy.StageScan, "scan"},
 }
 
-// secretActions are the action values: what the gateway did with the
-// credentials a request held. Off never finds any.
-var secretActions = [...]proxy.SecretsMode{proxy.SecretsRedact, proxy.SecretsBlock}
+// secretActions are the action values, indexed by proxy.SecretsAction;
+// none is never recorded, and a value this package doesn't know is other.
+var secretActions = [...]string{
+	proxy.SecretsActionNone.String(),
+	proxy.SecretsActionRedact.String(),
+	proxy.SecretsActionBlock.String(),
+	other,
+}
 
 // Upstream is an upstream the gateway serves. Protocol is its Provider's
 // Name(), as proxy.RequestInfo carries it.
@@ -166,9 +171,9 @@ type Metrics struct {
 	other    *routeAttrs
 	stages   [len(stages)][]metric.RecordOption
 	outcomes [len(outcomeNames)][]metric.AddOption
-	// secrets[type][action]; a type secrets.Types() doesn't list, or an
-	// action not in secretActions, is recorded as other.
-	secrets map[string]*[len(secretActions) + 1][]metric.AddOption
+	// secrets[type][action], indexed as secrets.Types() and
+	// secretActions.
+	secrets [secrets.NumTypes][len(secretActions)][]metric.AddOption
 }
 
 var _ proxy.Recorder = (*Metrics)(nil)
@@ -330,17 +335,10 @@ func newMetrics(cfg Config, reader sdkmetric.Reader) (*Metrics, error) {
 	for i, o := range outcomeNames {
 		m.outcomes[i] = addOpts(attribute.NewSet(keyOutcome.String(o)))
 	}
-	m.secrets = make(map[string]*[len(secretActions) + 1][]metric.AddOption)
-	for _, typ := range append(secrets.Types(), other) {
-		var opts [len(secretActions) + 1][]metric.AddOption
-		for i := range opts {
-			action := other
-			if i < len(secretActions) {
-				action = secretActions[i].String()
-			}
-			opts[i] = addOpts(attribute.NewSet(keySecretType.String(typ), keyAction.String(action)))
+	for t, typ := range secrets.Types() {
+		for a, action := range secretActions {
+			m.secrets[t][a] = addOpts(attribute.NewSet(keySecretType.String(typ), keyAction.String(action)))
 		}
-		m.secrets[typ] = &opts
 	}
 	return m, nil
 }
@@ -409,19 +407,14 @@ func (m *Metrics) RecordRequest(ctx context.Context, info proxy.RequestInfo) {
 		outcome = len(m.outcomes) - 1
 	}
 	m.decisions.Add(ctx, 1, m.outcomes[outcome]...)
-	if len(info.Secrets) > 0 {
-		action := len(secretActions)
-		for i, a := range secretActions {
-			if a == info.SecretsAction {
-				action = i
+	// One Add per type found, not per credential: a body of a million
+	// keys costs eight calls.
+	if info.SecretsAction != proxy.SecretsActionNone {
+		action := min(int(info.SecretsAction), len(secretActions)-1)
+		for t, n := range info.Secrets {
+			if n > 0 {
+				m.secretsFound.Add(ctx, int64(n), m.secrets[t][action]...)
 			}
-		}
-		for _, f := range info.Secrets {
-			opts, ok := m.secrets[f.Type]
-			if !ok {
-				opts = m.secrets[other]
-			}
-			m.secretsFound.Add(ctx, 1, opts[action]...)
 		}
 	}
 }

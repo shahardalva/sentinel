@@ -76,14 +76,18 @@ tool policies, and writes an audit log.
   is no-store. One INFO "admin" line per change (action, ids, prefix,
   actor "admin-token"), never the key or token.
 - Secrets: internal/secrets, stdlib only. The Handler scans each body
-  after reading it, before admission (StageScan, phase "scan"), per
-  proxy.Options.Secrets (SecretsMode; zero value SecretsRedact): redact
-  forwards secrets.Redact's body, block answers 400 invalid_request
-  naming the types (never values) and forwards nothing, off skips the
-  scan. Log: scan_us, and secrets, secret_types, secrets_action when found.
-  RequestInfo carries Scan, Secrets and SecretsAction; telemetry counts
-  sentinel.secrets.detected{type,action} (types from secrets.Types(),
-  else other). Request bodies only; responses are not scanned.
+  once it holds a slot (inside the concurrency cap; StageScan, phase
+  "scan"), per proxy.Options.Secrets (SecretsMode; zero value
+  SecretsRedact): redact forwards secrets.Redact's body (413 if that
+  grows it past MaxBodyBytes), block answers 400 invalid_request naming
+  the types (never values) and forwards nothing, off skips the scan.
+  Over maxSecretFindings (1000) a body is blocked in any mode. The logged
+  model is extracted from the scanned (redacted) body only. Log: scan_us,
+  and secrets, secret_types, secrets_action when found. RequestInfo
+  carries Scan, Secrets (counts per type, indexed as secrets.Types(),
+  [secrets.NumTypes]int) and SecretsAction (none, redact, block);
+  telemetry adds sentinel.secrets.detected{type,action} once per type.
+  Request bodies only; responses are not scanned (#79).
   Scan finds 8 credential types (Types(), a closed set for labels) in raw
   body bytes; Redact replaces each with [REDACTED:<type>]. A valid JSON
   body stays valid: token classes hold no quote or backslash, a private

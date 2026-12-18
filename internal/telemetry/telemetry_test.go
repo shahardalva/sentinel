@@ -237,21 +237,24 @@ func TestRecordRequest_Secrets(t *testing.T) {
 	m.RecordRequest(ctx, proxy.RequestInfo{
 		Upstream: "anthropic", Protocol: "anthropic", Status: 200,
 		Ran: proxy.StageReadBody | proxy.StageScan | proxy.StageUpstreamTTFB | proxy.StageStream, Scan: 50 * time.Microsecond,
-		Secrets:       []secrets.Finding{{Type: "aws_access_key_id"}, {Type: "aws_access_key_id"}, {Type: "github_token"}},
-		SecretsAction: proxy.SecretsRedact,
+		Secrets:       [secrets.NumTypes]int{1: 2, 2: 1}, // aws_access_key_id, github_token
+		SecretsAction: proxy.SecretsActionRedact,
 	})
 	m.RecordRequest(ctx, proxy.RequestInfo{
 		Upstream: "openai", Protocol: "openai", Status: 400, Failed: true, Phase: proxy.PhaseScan,
 		Ran: proxy.StageReadBody | proxy.StageScan, Scan: 30 * time.Microsecond,
-		Secrets:       []secrets.Finding{{Type: "aws_access_key_id"}, {Type: "not_a_type"}},
-		SecretsAction: proxy.SecretsBlock,
+		Secrets:       [secrets.NumTypes]int{1: 1},
+		SecretsAction: proxy.SecretsActionBlock,
 	})
+	// An action this package doesn't know, and counts with no action.
+	m.RecordRequest(ctx, proxy.RequestInfo{Status: 200, Secrets: [secrets.NumTypes]int{7: 1}, SecretsAction: 9})
+	m.RecordRequest(ctx, proxy.RequestInfo{Status: 200, Secrets: [secrets.NumTypes]int{7: 5}})
 	got := collect(t, reader)
 	wantSecrets := map[string]int64{
 		"action=redact,type=aws_access_key_id": 2,
 		"action=redact,type=github_token":      1,
 		"action=block,type=aws_access_key_id":  1,
-		"action=block,type=other":              1,
+		"action=other,type=stripe_secret_key":  1,
 	}
 	if g := got.sums(t, "sentinel.secrets.detected"); !equal(g, wantSecrets) {
 		t.Errorf("secrets.detected = %v, want %v", g, wantSecrets)

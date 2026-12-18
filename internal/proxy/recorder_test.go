@@ -194,7 +194,7 @@ func TestRecorder_EachPathRecordsOnce(t *testing.T) {
 				return proxy.Options{RateLimiter: allowAll, Admission: adm}
 			},
 			want: proxy.RequestInfo{Status: 503, Failed: true, Phase: proxy.PhaseAdmit, RateLimit: proxy.RateLimitAllowed,
-				Ran: proxy.StageRateLimit | proxy.StageReadBody | proxy.StageScan},
+				Ran: proxy.StageRateLimit | proxy.StageReadBody},
 		},
 		{
 			name:     "502",

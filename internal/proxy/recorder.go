@@ -63,19 +63,36 @@ type RequestInfo struct {
 	Scan              time.Duration
 	Total             time.Duration
 
-	// Secrets is what the body scan found, nil if none or not scanned;
-	// SecretsAction is what was done with them. Types come from
-	// secrets.Types(); offsets locate them in the body and say nothing of
-	// their values.
-	Secrets       []secrets.Finding
-	SecretsAction SecretsMode
+	// Secrets counts the credentials the body scan found, by type, indexed
+	// as secrets.Types(); all zero if none or not scanned. SecretsAction
+	// is what was done with them, SecretsActionNone if nothing was found.
+	Secrets       [secrets.NumTypes]int
+	SecretsAction SecretsAction
+}
+
+// SecretsAction is what a Handler did with the credentials in a body.
+type SecretsAction uint8
+
+const (
+	SecretsActionNone   SecretsAction = iota // none found, or not scanned
+	SecretsActionRedact                      // forwarded with them redacted
+	SecretsActionBlock                       // answered 400, nothing forwarded
+)
+
+var secretsActions = [...]string{SecretsActionNone: "none", SecretsActionRedact: "redact", SecretsActionBlock: "block"}
+
+func (a SecretsAction) String() string {
+	if int(a) < len(secretsActions) {
+		return secretsActions[a]
+	}
+	return "unknown"
 }
 
 // Request phases, as logged. A failure's phase says where it happened.
 const (
 	PhaseRateLimit = "rate_limit"
 	PhaseReadBody  = "read_body"
-	PhaseScan      = "scan"  // the body held credentials, in block mode
+	PhaseScan      = "scan"  // scanning the body for credentials, or blocked for them
 	PhaseAdmit     = "admit" // waiting for a concurrency slot
 	PhaseUpstream  = "upstream"
 	PhaseStream    = "stream"

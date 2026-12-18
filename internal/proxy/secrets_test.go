@@ -1,28 +1,52 @@
 package proxy_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 
+	"github.com/shahardalva/sentinel/internal/provider/openai"
 	"github.com/shahardalva/sentinel/internal/proxy"
+	"github.com/shahardalva/sentinel/internal/secrets"
 )
 
-// awsKey is built at run time so no literal looks like a live key.
-var awsKey = "AKIA" + "IOSFODNN7EXAMPLE"
+// Fixtures are built at run time so no literal looks like a live key.
+var (
+	awsKey  = "AKIA" + "IOSFODNN7EXAMPLE"
+	ghToken = "ghp" + "_" + strings.Repeat("aB3dE5fG7h", 4)
+	pemKey  = "-----BEGIN " + `RSA PRIVATE KEY-----\nMIIEowIBAAKCAQEA\nabc\n-----END RSA PRIVATE KEY-----`
+)
 
 func bodyWith(content string) string {
 	return `{"model":"claude-sonnet-5-5","max_tokens":16,"messages":[{"role":"user","content":"` + content + `"}]}`
 }
 
-// capturingUpstream answers 200 and keeps every body it receives.
+// counts is a RequestInfo.Secrets value: n of each named type.
+func counts(t *testing.T, pairs ...any) (c [secrets.NumTypes]int) {
+	t.Helper()
+	for i := 0; i < len(pairs); i += 2 {
+		j := slices.Index(secrets.Types(), pairs[i].(string))
+		if j < 0 {
+			t.Fatalf("unknown type %v", pairs[i])
+		}
+		c[j] = pairs[i+1].(int)
+	}
+	return c
+}
+
+// capturingUpstream answers 200 and keeps every body it receives, with its
+// declared length.
 type capturingUpstream struct {
-	mu     sync.Mutex
-	bodies []string
+	mu      sync.Mutex
+	bodies  []string
+	lengths []int64
 }
 
 func (c *capturingUpstream) serve(t *testing.T) *httptest.Server {
@@ -30,6 +54,7 @@ func (c *capturingUpstream) serve(t *testing.T) *httptest.Server {
 		b, _ := io.ReadAll(r.Body)
 		c.mu.Lock()
 		c.bodies = append(c.bodies, string(b))
+		c.lengths = append(c.lengths, r.ContentLength)
 		c.mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		io.WriteString(w, `{"type":"message"}`)
@@ -57,8 +82,8 @@ func TestSecrets_RedactByDefault(t *testing.T) {
 	if len(bodies) != 1 || bodies[0] != want {
 		t.Fatalf("upstream got %q, want %q", bodies, want)
 	}
-	if !json.Valid([]byte(bodies[0])) {
-		t.Error("redacted body is not valid JSON")
+	if up.lengths[0] != int64(len(want)) {
+		t.Errorf("upstream Content-Length %d, want %d", up.lengths[0], len(want))
 	}
 	if strings.Contains(logs.String(), awsKey) {
 		t.Error("the log holds the key")
@@ -70,12 +95,12 @@ func TestSecrets_RedactByDefault(t *testing.T) {
 	if _, ok := line["scan_us"]; !ok {
 		t.Error("log has no scan_us")
 	}
-	if line["level"] != "INFO" {
-		t.Errorf("level %v, want INFO", line["level"])
+	if line["level"] != "INFO" || line["model"] != "claude-sonnet-5-5" {
+		t.Errorf("level %v, model %v; want INFO and the model", line["level"], line["model"])
 	}
 	info := rec.requests[0]
-	if !info.Ran.Has(proxy.StageScan) || len(info.Secrets) != 1 || info.Secrets[0].Type != "aws_access_key_id" || info.SecretsAction != proxy.SecretsRedact {
-		t.Errorf("RequestInfo: ran %b, secrets %+v, action %v", info.Ran, info.Secrets, info.SecretsAction)
+	if !info.Ran.Has(proxy.StageScan) || info.Secrets != counts(t, "aws_access_key_id", 1) || info.SecretsAction != proxy.SecretsActionRedact {
+		t.Errorf("RequestInfo: ran %b, secrets %v, action %v", info.Ran, info.Secrets, info.SecretsAction)
 	}
 }
 
@@ -84,30 +109,50 @@ func TestSecrets_Block(t *testing.T) {
 	rec := &fakeRecorder{}
 	adm := proxy.NewAdmission(1)
 	h, logs := newGateway(t, up.serve(t).URL, proxy.Options{Secrets: proxy.SecretsBlock, Recorder: rec, Admission: adm})
-	ghToken := "ghp" + "_" + strings.Repeat("aB3dE5fG7h", 4)
-	resp := post(h, bodyWith(awsKey+" and "+ghToken+" and "+awsKey))
+	resp := post(h, bodyWith(awsKey+" and "+ghToken+" and "+awsKey+` and\n`+pemKey))
 	if resp.Code != http.StatusBadRequest || errorType(t, resp) != "invalid_request_error" {
 		t.Fatalf("status %d, body %s; want a 400 invalid_request_error", resp.Code, resp.Body)
 	}
-	if msg := resp.Body.String(); !strings.Contains(msg, "aws_access_key_id, github_token") || strings.Count(msg, "aws_access_key_id") != 1 || strings.Contains(msg, awsKey) {
-		t.Errorf("error body %s: want the types once each, never the key", msg)
+	msg := resp.Body.String()
+	if !strings.Contains(msg, "aws_access_key_id, github_token, private_key") || strings.Count(msg, "aws_access_key_id") != 1 ||
+		strings.Contains(msg, awsKey) || strings.Contains(msg, "MIIE") {
+		t.Errorf("error body %s: want the types once each, never a value", msg)
 	}
 	if n := len(up.got()); n != 0 {
 		t.Errorf("upstream got %d requests, want none", n)
 	}
 	if adm.InUse() != 0 {
-		t.Error("a blocked request still holds a slot")
+		t.Error("a blocked request still holds its slot")
 	}
-	if strings.Contains(logs.String(), awsKey) {
-		t.Error("the log holds the key")
+	if strings.Contains(logs.String(), awsKey) || strings.Contains(logs.String(), "MIIE") {
+		t.Error("the log holds a credential")
 	}
 	line := logLine(t, logs)
-	if line["status"] != 400.0 || line["phase"] != "scan" || line["secrets_action"] != "block" || line["secrets"] != 3.0 || line["level"] != "WARN" {
+	if line["status"] != 400.0 || line["phase"] != "scan" || line["secrets_action"] != "block" || line["secrets"] != 4.0 || line["level"] != "WARN" {
 		t.Errorf("log: %v", line)
 	}
 	info := rec.requests[0]
-	if info.Phase != proxy.PhaseScan || !info.Failed || info.SecretsAction != proxy.SecretsBlock || len(info.Secrets) != 3 || info.Ran.Has(proxy.StageUpstreamTTFB) {
+	if info.Phase != proxy.PhaseScan || !info.Failed || info.SecretsAction != proxy.SecretsActionBlock ||
+		info.Secrets != counts(t, "aws_access_key_id", 2, "github_token", 1, "private_key", 1) || info.Ran.Has(proxy.StageUpstreamTTFB) {
 		t.Errorf("RequestInfo: %+v", info)
+	}
+}
+
+// A key sent as the model reaches neither the upstream nor the log, in
+// either mode.
+func TestSecrets_KeyAsModel(t *testing.T) {
+	openaiKey := "sk-proj" + "-" + strings.Repeat("aB3dE5fG7h", 5)
+	b := `{"model":"` + openaiKey + `","max_tokens":16,"messages":[]}`
+	for _, mode := range []proxy.SecretsMode{proxy.SecretsRedact, proxy.SecretsBlock} {
+		up := &capturingUpstream{}
+		h, logs := newGateway(t, up.serve(t).URL, proxy.Options{Secrets: mode})
+		post(h, b)
+		if strings.Contains(logs.String(), openaiKey) || slices.ContainsFunc(up.got(), func(s string) bool { return strings.Contains(s, openaiKey) }) {
+			t.Errorf("%v: the key leaked: log %s", mode, logs)
+		}
+		if m := logLine(t, logs)["model"]; m != "[REDACTED:openai_api_key]" {
+			t.Errorf("%v: logged model %v, want the redacted value", mode, m)
+		}
 	}
 }
 
@@ -128,7 +173,7 @@ func TestSecrets_Off(t *testing.T) {
 			t.Errorf("log has %s with scanning off", k)
 		}
 	}
-	if info := rec.requests[0]; info.Ran.Has(proxy.StageScan) || info.Secrets != nil {
+	if info := rec.requests[0]; info.Ran.Has(proxy.StageScan) || info.SecretsAction != proxy.SecretsActionNone {
 		t.Errorf("RequestInfo with scanning off: %+v", info)
 	}
 }
@@ -136,7 +181,8 @@ func TestSecrets_Off(t *testing.T) {
 func TestSecrets_CleanBodyUnchanged(t *testing.T) {
 	for _, mode := range []proxy.SecretsMode{proxy.SecretsRedact, proxy.SecretsBlock} {
 		up := &capturingUpstream{}
-		h, logs := newGateway(t, up.serve(t).URL, proxy.Options{Secrets: mode})
+		rec := &fakeRecorder{}
+		h, logs := newGateway(t, up.serve(t).URL, proxy.Options{Secrets: mode, Recorder: rec})
 		b := bodyWith(`sk-project plan\n\"AKIA\" is how AWS key IDs start`)
 		if resp := post(h, b); resp.Code != http.StatusOK {
 			t.Fatalf("%v: status %d", mode, resp.Code)
@@ -151,13 +197,97 @@ func TestSecrets_CleanBodyUnchanged(t *testing.T) {
 		if _, ok := line["scan_us"]; !ok {
 			t.Errorf("%v: log has no scan_us", mode)
 		}
+		if info := rec.requests[0]; info.SecretsAction != proxy.SecretsActionNone || info.Secrets != counts(t) {
+			t.Errorf("%v: RequestInfo for a clean body: %+v", mode, info)
+		}
 	}
 }
 
-func TestSecretsMode_String(t *testing.T) {
+// The OpenAI route redacts too, after escapes, and sends the new length.
+func TestSecrets_OpenAIRoute(t *testing.T) {
+	up := &capturingUpstream{}
+	srv := up.serve(t)
+	p, err := openai.New(openai.Config{APIKey: upstreamKey, BaseURL: srv.URL + "/v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var logs bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logs, nil))
+	mux := http.NewServeMux()
+	mux.Handle("POST /v1/chat/completions", proxy.RequireKey([]string{gatewayKey}, p, logger, proxy.NewHandler(p, logger, proxy.Options{})))
+	b := `{"model":"gpt-5","messages":[{"role":"user","content":"caf\u00e9\n` + awsKey + `\t` + ghToken + `"}]}`
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(b))
+	req.Header.Set("Authorization", "Bearer "+gatewayKey)
+	w := httptest.NewRecorder()
+	mux.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d: %s", w.Code, w.Body)
+	}
+	want := `{"model":"gpt-5","messages":[{"role":"user","content":"caf\u00e9\n[REDACTED:aws_access_key_id]\t[REDACTED:github_token]"}]}`
+	got := up.got()
+	if len(got) != 1 || got[0] != want || !json.Valid([]byte(got[0])) || up.lengths[0] != int64(len(want)) {
+		t.Errorf("upstream got %q (length %v), want %q", got, up.lengths, want)
+	}
+}
+
+// Past maxSecretFindings a body is blocked even in redact mode.
+func TestSecrets_TooManyAreBlocked(t *testing.T) {
+	for n, wantStatus := range map[int]int{1000: http.StatusOK, 1001: http.StatusBadRequest} {
+		up := &capturingUpstream{}
+		h, logs := newGateway(t, up.serve(t).URL, proxy.Options{})
+		resp := post(h, bodyWith(strings.Repeat(awsKey+" ", n)))
+		if resp.Code != wantStatus {
+			t.Errorf("%d keys: status %d, want %d", n, resp.Code, wantStatus)
+		}
+		if line := logLine(t, logs); line["secrets"] != float64(n) {
+			t.Errorf("%d keys: logged %v", n, line["secrets"])
+		}
+	}
+}
+
+// A redacted body can be longer than the original; past the limit it is
+// answered 413 here rather than by the upstream.
+func TestSecrets_RedactedBodyOverLimit(t *testing.T) {
+	b := bodyWith(strings.Repeat(awsKey+" ", 10))
+	up := &capturingUpstream{}
+	h, logs := newGateway(t, up.serve(t).URL, proxy.Options{MaxBodyBytes: int64(len(b))})
+	resp := post(h, b)
+	if resp.Code != http.StatusRequestEntityTooLarge || errorType(t, resp) != "request_too_large" {
+		t.Errorf("status %d: %s; want 413 request_too_large", resp.Code, resp.Body)
+	}
+	if len(up.got()) != 0 {
+		t.Error("forwarded a body over the limit")
+	}
+	if line := logLine(t, logs); line["phase"] != "scan" || line["secrets_action"] != "redact" {
+		t.Errorf("log: %v", line)
+	}
+}
+
+// The scan runs inside the concurrency cap: a request shed at admission
+// is never scanned, and logs no model it didn't scan.
+func TestSecrets_ScanAfterAdmission(t *testing.T) {
+	adm := proxy.NewAdmission(1)
+	adm.TryAcquire()
+	defer adm.Release()
+	rec := &fakeRecorder{}
+	h, logs := newGateway(t, unusedUpstream, proxy.Options{Admission: adm, Recorder: rec})
+	if resp := post(h, `{"model":"`+awsKey+`"}`); resp.Code != http.StatusServiceUnavailable {
+		t.Fatalf("status %d, want 503", resp.Code)
+	}
+	if rec.requests[0].Ran.Has(proxy.StageScan) || strings.Contains(logs.String(), awsKey) {
+		t.Errorf("shed request scanned or logged its body: %+v %s", rec.requests[0], logs)
+	}
+}
+
+func TestSecretsStrings(t *testing.T) {
 	for m, want := range map[proxy.SecretsMode]string{proxy.SecretsRedact: "redact", proxy.SecretsOff: "off", proxy.SecretsBlock: "block", 9: "unknown"} {
 		if got := m.String(); got != want {
-			t.Errorf("%d.String() = %q, want %q", m, got, want)
+			t.Errorf("mode %d.String() = %q, want %q", m, got, want)
+		}
+	}
+	for a, want := range map[proxy.SecretsAction]string{proxy.SecretsActionNone: "none", proxy.SecretsActionRedact: "redact", proxy.SecretsActionBlock: "block", 9: "unknown"} {
+		if got := a.String(); got != want {
+			t.Errorf("action %d.String() = %q, want %q", a, got, want)
 		}
 	}
 }

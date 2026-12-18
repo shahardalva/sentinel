@@ -14,7 +14,6 @@ import (
 	"net/http"
 	"os"
 	"runtime/debug"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -147,7 +146,13 @@ var (
 	errRateLimited     = errors.New("client over its rate limit")
 	errBadResponse     = errors.New("provider broke its contract")
 	errSecretsBlocked  = errors.New("request body holds credentials")
+	errRedactedTooBig  = errors.New("request body over the limit once redacted")
 )
+
+// maxSecretFindings caps the credentials one body may hold and still be
+// forwarded redacted: past it the request is blocked in any mode. No real
+// prompt carries this many, and each one costs memory and redaction.
+const maxSecretFindings = 1000
 
 // SecretsMode is what a Handler does with credentials found in a request
 // body. The zero value, SecretsRedact, is the default.
@@ -217,8 +222,9 @@ type Options struct {
 	// nothing and costs nothing.
 	Recorder Recorder
 	// Secrets is what to do with credentials in a request body
-	// (internal/secrets), checked once the body is in, before a slot is
-	// taken. The zero value redacts them.
+	// (internal/secrets), checked once the request holds a slot, so the
+	// concurrency cap bounds the scan's work too. The zero value redacts
+	// them.
 	Secrets SecretsMode
 }
 
@@ -293,7 +299,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		limit                       *RateLimit // nil unless the limiter decided
 		readDur, ttfbDur, streamDur time.Duration
 		scanDur                     time.Duration
-		found                       []secrets.Finding
+		nSecrets                    int                   // credentials found
+		secretCounts                [secrets.NumTypes]int // by type
+		secretsAction               SecretsAction         // what was done with them
 		failure                     error
 		outcome                     RateLimitOutcome // for the Recorder
 		ran                         Stages           // for the Recorder
@@ -332,11 +340,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if ran.Has(StageScan) {
 			attrs = append(attrs, slog.Int64("scan_us", scanDur.Microseconds()))
 		}
-		if len(found) > 0 {
+		if nSecrets > 0 {
 			attrs = append(attrs,
-				slog.Int("secrets", len(found)),
-				slog.String("secret_types", secretTypes(found)),
-				slog.String("secrets_action", h.secrets.String()))
+				slog.Int("secrets", nSecrets),
+				slog.String("secret_types", secretTypes(&secretCounts)),
+				slog.String("secrets_action", secretsAction.String()))
 		}
 		if phase == PhaseUpstream || phase == PhaseStream {
 			attrs = append(attrs, slog.Int64("upstream_ttfb_ms", ttfbDur.Milliseconds()))
@@ -370,10 +378,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				Stream:            streamDur,
 				Scan:              scanDur,
 				Total:             total,
-				Secrets:           found,
-			}
-			if len(found) > 0 {
-				info.SecretsAction = h.secrets
+				Secrets:           secretCounts,
+				SecretsAction:     secretsAction,
 			}
 			if info.Failed {
 				info.Phase = phase
@@ -468,27 +474,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		rejectEarly(w, h.provider, status, ErrInvalidRequest, "could not read request body")
 		return
 	}
-	model = truncate(extractModel(body), maxLoggedModel)
-
-	// Before a slot is taken: a blocked request costs no upstream capacity.
-	if h.secrets != SecretsOff {
-		ran |= StageScan
-		scanStart := time.Now()
-		found = secrets.Scan(body)
-		scanDur = time.Since(scanStart)
-		if len(found) > 0 {
-			if h.secrets == SecretsBlock {
-				phase = PhaseScan
-				failure = errSecretsBlocked
-				status = http.StatusBadRequest
-				writeError(w, h.provider, status, ErrInvalidRequest,
-					"request contains credentials: "+secretTypes(found)+"; remove them and retry")
-				return
-			}
-			body = secrets.Redact(body, found)
-		}
-	}
-
 	// The slot is taken only once the body is in, so a slow upload can't hold
 	// one. Shed load rather than queue: a queued request still holds its
 	// connection, and waiting only moves the memory pressure elsewhere.
@@ -501,6 +486,41 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer h.admission.Release()
+
+	// Inside the concurrency cap: the scan's work, linear in the body but
+	// up to 32 MiB of it, is bounded by the slots. model is read only from
+	// the scanned body, so a key sent as the model never reaches the log.
+	if h.secrets != SecretsOff {
+		phase = PhaseScan
+		ran |= StageScan
+		scanStart := time.Now()
+		found := secrets.Scan(body)
+		scanDur = time.Since(scanStart)
+		if nSecrets = len(found); nSecrets > 0 {
+			secretCounts = secrets.Count(found)
+			redacted := secrets.Redact(body, found)
+			if h.secrets == SecretsBlock || nSecrets > maxSecretFindings {
+				secretsAction = SecretsActionBlock
+				model = truncate(extractModel(redacted), maxLoggedModel)
+				failure = errSecretsBlocked
+				status = http.StatusBadRequest
+				writeError(w, h.provider, status, ErrInvalidRequest,
+					"request contains credentials: "+secretTypes(&secretCounts)+"; remove them and retry")
+				return
+			}
+			secretsAction = SecretsActionRedact
+			body = redacted
+			// A placeholder can be longer than what it replaces.
+			if int64(len(body)) > h.maxBody {
+				model = truncate(extractModel(body), maxLoggedModel)
+				failure = errRedactedTooBig
+				status = http.StatusRequestEntityTooLarge
+				writeError(w, h.provider, status, ErrRequestTooLarge, "request body too large once its credentials are redacted")
+				return
+			}
+		}
+	}
+	model = truncate(extractModel(body), maxLoggedModel)
 
 	// One context for the whole upstream exchange. Timers cancel it with a
 	// cause, so a timeout is distinguishable from the client going away.
@@ -575,16 +595,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	streamDur = time.Since(streamStart)
 }
 
-// secretTypes lists the types in fs once each, sorted, joined by ", ":
+// secretTypes lists the types counted in c, sorted, joined by ", ":
 // values from a closed set, safe to log and to send back.
-func secretTypes(fs []secrets.Finding) string {
-	types := make([]string, 0, len(fs))
-	for _, f := range fs {
-		types = append(types, f.Type)
+func secretTypes(c *[secrets.NumTypes]int) string {
+	var types []string
+	for i, typ := range secretTypeNames {
+		if c[i] > 0 {
+			types = append(types, typ)
+		}
 	}
-	slices.Sort(types)
-	return strings.Join(slices.Compact(types), ", ")
+	return strings.Join(types, ", ")
 }
+
+var secretTypeNames = secrets.Types()
 
 // checkResponse reports whether a Provider kept its contract for a nil
 // error: a non-nil Response with a non-nil Body and a 2xx, 4xx or 5xx

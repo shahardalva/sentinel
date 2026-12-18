@@ -345,6 +345,23 @@ func matchPrivateKey(b []byte, s int, st *scanState) result {
 	return result{end: e, seen: h}
 }
 
+// NumTypes is the number of types: len(Types()).
+const NumTypes = len(recognizers)
+
+// Count returns how many of fs have each type, indexed as Types().
+// A finding of a type Types() doesn't list is not counted.
+func Count(fs []Finding) (c [NumTypes]int) {
+	for _, f := range fs {
+		for i := range recognizers {
+			if recognizers[i].typ == f.Type {
+				c[i]++
+				break
+			}
+		}
+	}
+	return c
+}
+
 // Types returns every type a Finding can have, sorted: a closed set,
 // safe for metric labels.
 func Types() []string {
