@@ -327,7 +327,10 @@ func TestScan_SeveralInOrderAndRepeats(t *testing.T) {
 // body of near-misses must not cost more per byte than a few passes.
 func TestScan_LinearWork(t *testing.T) {
 	const size = 256 << 10
-	const budget = 32 // bytes read per body byte; the worst unit reads about 25
+	const budget = 24 // bytes read per body byte; the worst unit (snl_) reads about 21
+	// The separator path is tighter: one table lookup per byte, so a
+	// regression there shows.
+	tight := map[string]int{"-": 8, "_": 8, "sk-": 14}
 	for _, unit := range []string{
 		"xoxb" + "-1-",
 		"xoxb" + "-",
@@ -352,8 +355,51 @@ func TestScan_LinearWork(t *testing.T) {
 		"xoxe.xoxp-",
 	} {
 		b := []byte(strings.Repeat(unit, size/len(unit)+1)[:size])
-		if _, work := scan(b); work > budget*len(b) {
-			t.Errorf("%q repeated: read %d bytes for %d, over %dx", unit, work, len(b), budget)
+		limit := budget
+		if l, ok := tight[unit]; ok {
+			limit = l
+		}
+		if _, work := scan(b); work > limit*len(b) {
+			t.Errorf("%q repeated: read %d bytes for %d, over %dx", unit, work, len(b), limit)
+		}
+	}
+}
+
+// A body with no secret costs at most the scanner's own state: candidates
+// are never collected.
+func TestScan_Allocations(t *testing.T) {
+	for _, unit := range []string{"-", "_", "sk-", "snl_", "ghp_", "xoxb-"} {
+		b := []byte(strings.Repeat(unit, (64<<10)/len(unit)))
+		if n := testing.AllocsPerRun(10, func() { Scan(b) }); n > 1 {
+			t.Errorf("%q repeated: %v allocations per Scan, want at most 1", unit, n)
+		}
+	}
+}
+
+// The candidate passes rely on how init lays out the prefixes.
+func TestPrefixLayout(t *testing.T) {
+	group := map[int]int{} // recognizer -> its pass: a separator index, or -1 for plain
+	in := func(rec, g int) {
+		if old, ok := group[rec]; ok && old != g {
+			t.Errorf("%s has prefixes in two passes", recognizers[rec].typ)
+		}
+		group[rec] = g
+	}
+	for _, e := range plain {
+		in(e.rec, -1)
+	}
+	for k, entries := range bySep {
+		for i, e := range entries {
+			in(e.rec, k)
+			if strings.IndexAny(e.prefix, "_-") != e.off || e.prefix[e.off] != seps[k] {
+				t.Errorf("%q: off %d is not its first separator %q", e.prefix, e.off, seps[k])
+			}
+			if i > 0 && entries[i-1].off < e.off {
+				t.Errorf("%q: not sorted by offset descending", e.prefix)
+			}
+			if (i >= atStart[k]) != (e.off == 0) {
+				t.Errorf("%q: atStart %d does not split off == 0", e.prefix, atStart[k])
+			}
 		}
 	}
 }

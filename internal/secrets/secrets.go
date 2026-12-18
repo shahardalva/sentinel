@@ -60,8 +60,9 @@ type entry struct {
 
 // Built in init from recognizers. bySep[k] holds the prefixes whose first
 // separator is seps[k], by offset descending: a hit then yields its
-// candidates in increasing order, and so does the whole pass, since no
-// prefix holds its separator before off. plain holds the others.
+// candidates in increasing order, and so does the whole pass for each
+// recognizer, since no prefix holds a separator before off. Only within
+// one pass: each pass starts the skips over. plain holds the others.
 var (
 	seps  = [...]byte{'-', '_'}
 	bySep [len(seps)][]entry
@@ -374,6 +375,7 @@ type scanner struct {
 func scan(b []byte) ([]Finding, int) {
 	sc := scanner{b: b}
 	for k, sep := range seps {
+		sc.until = [len(recognizers)]int{}
 		for i := 0; ; {
 			j := bytes.IndexByte(b[i:], sep)
 			if j < 0 {
